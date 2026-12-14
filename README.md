@@ -11,6 +11,8 @@ conversations in Emacs.
 - Color in the activity means something: running or failed.
 - A one-line header: agent, model, mode, project, context used and status. Click
   the model or the mode to change it. What does not fit is left out.
+- Code blocks get syntax colors in more languages, like `bash`, and those that
+  only have a tree-sitter mode, like Go or TypeScript.
 - Colors are derived from the current theme, and follow it when it changes.
 
 It only changes how things are drawn, never the conversation's text.
@@ -30,7 +32,7 @@ Requires Emacs 29.1, agent-shell, and
 ```
 
 `M-x agent-shell-studio-mode` turns it off and brings the previous look back.
-Tool calls and plans already drawn keep their icons.
+Tool calls, plans and code blocks already drawn keep their look.
 
 ## Configuration
 
@@ -38,6 +40,7 @@ Tool calls and plans already drawn keep their icons.
 | :-- | :-- | :-- |
 | `agent-shell-studio-user-name` | `"You"` | name above your prompts |
 | `agent-shell-studio-header` | `t` | use the one-line header |
+| `agent-shell-studio-languages` | | mode that colors each language, like `sh` for `bash` |
 | `agent-shell-studio-highlight-line` | `nil` | keep `global-hl-line-mode` in conversations |
 | `agent-shell-studio-line-spacing` | `nil` | extra space between lines; leaves gaps in table borders |
 | `agent-shell-studio-tool-icons` | | icon of each kind of tool call |

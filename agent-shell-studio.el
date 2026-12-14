@@ -29,6 +29,7 @@
 ;; - tool calls and thoughts step back, so the replies stand out
 ;; - color in the activity means something: running or failed
 ;; - a one-line header with the model, mode, context used and status
+;; - code blocks have syntax colors in more languages
 ;;
 ;;   (agent-shell-studio-mode 1)
 ;;
@@ -39,6 +40,7 @@
 ;;; Code:
 
 (require 'agent-shell)
+(require 'cl-lib)
 (require 'color)
 (require 'face-remap)
 (require 'map)
@@ -47,6 +49,11 @@
 (require 'subr-x)
 
 (defvar global-hl-line-mode)
+(defvar treesit-auto-install-grammar)
+(defvar warning-suppress-log-types)
+(defvar warning-suppress-types)
+(declare-function treesit-parser-list "treesit.c"
+                  (&optional buffer language tag))
 
 ;;;; Options
 
@@ -87,6 +94,18 @@ Tables are drawn with line characters, which this leaves gaps between."
     (t             . "nf-cod-tools"))
   "Codicon of each kind of tool call; t is for any other kind."
   :type '(alist :key-type (choice string (const t)) :value-type string))
+
+(defcustom agent-shell-studio-languages
+  '(("bash" . "sh") ("console" . "sh") ("shell" . "sh") ("zsh" . "sh")
+    ("cs" . "csharp") ("docker" . "dockerfile") ("ex" . "elixir")
+    ("golang" . "go") ("jsonc" . "json") ("jsx" . "js") ("make" . "makefile")
+    ("nu" . "nushell") ("py" . "python") ("rb" . "ruby") ("rs" . "rust")
+    ("toml" . "conf-toml") ("ts" . "typescript") ("yml" . "yaml"))
+  "Languages of code blocks, with the mode that colors each, without \"-mode\".
+A language not listed uses the mode named after it.  When there is no
+such mode, its tree-sitter mode is used, like `go-ts-mode' for \"go\".
+Entries of `agent-shell-markdown-language-mapping' come first."
+  :type '(alist :key-type string :value-type string))
 
 ;;;; Faces
 
@@ -232,6 +251,62 @@ failed has a color, and one that failed also says so."
               (propertize (concat name
                                   (when (equal status "failed") " failed"))
                           'font-lock-face face)))))
+
+;;;; Code blocks
+
+;; agent-shell colors a block with the mode named after its language, so it
+;; misses languages that only have a tree-sitter mode.  This adds what it
+;; misses to its list of languages, when a block first needs it.
+
+(defvar agent-shell-studio--languages-added nil
+  "Entries added to `agent-shell-markdown-language-mapping'.")
+
+(defun agent-shell-studio--tree-sitter-mode-p (mode)
+  "Return non-nil if the tree-sitter mode MODE works here.
+That is, if all the grammars it wants are installed.  Otherwise it would
+ask to install them in the middle of a reply."
+  (and (fboundp mode)
+       (let ((treesit-auto-install-grammar 'ask)
+             (warning-suppress-types '((treesit)))
+             (warning-suppress-log-types '((treesit)))
+             (inhibit-message t))
+         (catch 'missing
+           (cl-letf (((symbol-function 'y-or-n-p)
+                      (lambda (&rest _) (throw 'missing nil))))
+             (with-temp-buffer
+               (ignore-errors
+                 (delay-mode-hooks (funcall mode))
+                 (treesit-parser-list))))))))
+
+(defun agent-shell-studio--language-mode (language)
+  "Return the mode that colors LANGUAGE, without \"-mode\"."
+  (let ((name (or (cdr (assoc language agent-shell-studio-languages)) language)))
+    (if (and (not (fboundp (intern (concat name "-mode"))))
+             (agent-shell-studio--tree-sitter-mode-p
+              (intern (concat name "-ts-mode"))))
+        (concat name "-ts")
+      name)))
+
+(defun agent-shell-studio--add-languages (context)
+  "Tell agent-shell how to color the code blocks of CONTEXT.
+For `agent-shell-markdown-render-functions', which run before that."
+  (dolist (block (map-elt context :source-blocks))
+    (let ((language (downcase (string-trim (or (map-elt block :language) "")))))
+      (unless (or (string-empty-p language)
+                  (not (map-elt block :complete))
+                  (assoc language agent-shell-markdown-language-mapping))
+        (let ((entry (cons language (agent-shell-studio--language-mode language))))
+          (push entry agent-shell-studio--languages-added)
+          (push entry agent-shell-markdown-language-mapping)))))
+  nil)
+
+(defun agent-shell-studio--remove-languages ()
+  "Undo `agent-shell-studio--add-languages'."
+  (setq agent-shell-markdown-language-mapping
+        (seq-remove (lambda (entry)
+                      (memq entry agent-shell-studio--languages-added))
+                    agent-shell-markdown-language-mapping)
+        agent-shell-studio--languages-added nil))
 
 ;;;; Header
 
@@ -439,6 +514,8 @@ What does not fit is left out, the least important first."
         (set-default option value))))
   (advice-add agent-shell-studio--header-function
               :around #'agent-shell-studio--render-header)
+  (add-hook 'agent-shell-markdown-render-functions
+            #'agent-shell-studio--add-languages)
   (dolist (hook agent-shell-studio--hooks)
     (add-hook hook #'agent-shell-studio--setup))
   (agent-shell-studio--refresh #'agent-shell-studio--setup))
@@ -451,6 +528,9 @@ What does not fit is left out, the least important first."
   (setq agent-shell-studio--saved nil)
   (advice-remove agent-shell-studio--header-function
                  #'agent-shell-studio--render-header)
+  (remove-hook 'agent-shell-markdown-render-functions
+               #'agent-shell-studio--add-languages)
+  (agent-shell-studio--remove-languages)
   (dolist (hook agent-shell-studio--hooks)
     (remove-hook hook #'agent-shell-studio--setup))
   (agent-shell-studio--refresh #'agent-shell-studio--teardown))

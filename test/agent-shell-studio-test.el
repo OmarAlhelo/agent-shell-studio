@@ -132,6 +132,42 @@
       (should-not agent-shell-studio--cookies)
       (should (equal text (buffer-substring-no-properties (point-min) (point-max)))))))
 
+;;;; Code blocks
+
+(defun agent-shell-studio-test--colored-p (markdown string)
+  "Return non-nil if STRING in MARKDOWN has a syntax color once converted."
+  (let ((text (agent-shell-markdown-convert markdown)))
+    (seq-some (lambda (face) (string-prefix-p "font-lock-" (format "%s" face)))
+              (ensure-list (get-text-property (string-search string text)
+                                              'face text)))))
+
+(ert-deftest agent-shell-studio-colors-more-languages ()
+  (let ((bash "```bash\nif true; then ls; fi\n```\n")
+        (before agent-shell-markdown-language-mapping))
+    (should-not (agent-shell-studio-test--colored-p bash "then"))
+    (agent-shell-studio-test--with-mode
+      (should (agent-shell-studio-test--colored-p bash "then"))
+      (should (agent-shell-studio-test--colored-p
+               "```python\nreturn 1\n```\n" "return"))
+      (should-not (agent-shell-studio-test--colored-p
+                   "```nosuch\nreturn 1\n```\n" "return")))
+    (should (equal before agent-shell-markdown-language-mapping))))
+
+(ert-deftest agent-shell-studio-keeps-your-languages ()
+  (let ((agent-shell-markdown-language-mapping '(("bash" . "text"))))
+    (agent-shell-studio-test--with-mode
+      (should-not (agent-shell-studio-test--colored-p
+                   "```bash\nif true; then ls; fi\n```\n" "then")))
+    (should (equal agent-shell-markdown-language-mapping '(("bash" . "text"))))))
+
+(ert-deftest agent-shell-studio-never-asks-for-a-grammar ()
+  "A mode that wants to install a grammar is not used."
+  (cl-letf (((symbol-function 'fake-ts-mode)
+             (lambda () (y-or-n-p "Install it?"))))
+    (should-not (agent-shell-studio--tree-sitter-mode-p 'fake-ts-mode))
+    (should (equal "fake" (agent-shell-studio--language-mode "fake"))))
+  (should-not (agent-shell-studio--tree-sitter-mode-p 'nosuch-ts-mode)))
+
 (provide 'agent-shell-studio-test)
 
 ;;; agent-shell-studio-test.el ends here
