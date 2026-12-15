@@ -25,11 +25,12 @@ Requires Emacs 29.1, agent-shell, and
 
 ```elisp
 (use-package agent-shell-studio
-  :load-path "~/Repos/agent-shell-studio"
-  :ensure nil
+  :vc (:url "https://github.com/OmarAlhelo/agent-shell-studio")
   :after agent-shell
   :config (agent-shell-studio-mode 1))
 ```
+
+`:vc` needs Emacs 30; on Emacs 29, clone the repository and use `:load-path`.
 
 `M-x agent-shell-studio-mode` turns it off and brings the previous look back.
 Tool calls, plans and code blocks already drawn keep their look.
