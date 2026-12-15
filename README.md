@@ -25,7 +25,7 @@ Requires Emacs 29.1, agent-shell, and
 
 ```elisp
 (use-package agent-shell-studio
-  :vc (:url "https://github.com/OmarAlhelo/agent-shell-studio")
+  :vc (:url "https://github.com/OmarAlhelo/agent-shell-studio" :rev :newest)
   :after agent-shell
   :config (agent-shell-studio-mode 1))
 ```
