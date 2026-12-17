@@ -25,11 +25,12 @@
 
 ;; agent-shell-studio changes how agent-shell conversations look:
 ;;
-;; - a thin line starts each prompt, and names replace the filled badges
+;; - prompts are in a box, and icons beside the text replace the names
 ;; - tool calls and thoughts step back, so the replies stand out
 ;; - color in the activity means something: running or failed
 ;; - a one-line header with the model, mode, context used and status
 ;; - code blocks have syntax colors in more languages
+;; - previous responses fold to one line
 ;;
 ;;   (agent-shell-studio-mode 1)
 ;;
@@ -48,6 +49,9 @@
 (require 'seq)
 (require 'subr-x)
 
+(defvar agent-shell-studio-mode)
+(defvar agent-shell-studio--folds)
+(defvar agent-shell-studio--subscription)
 (defvar global-hl-line-mode)
 (defvar treesit-auto-install-grammar)
 (defvar warning-suppress-log-types)
@@ -61,10 +65,6 @@
   "A cleaner look for agent-shell."
   :group 'agent-shell
   :prefix "agent-shell-studio-")
-
-(defcustom agent-shell-studio-user-name "You"
-  "Name shown above your prompts."
-  :type 'string)
 
 (defcustom agent-shell-studio-header t
   "Whether to replace the header of agent-shell with a one-line one.
@@ -107,22 +107,33 @@ such mode, its tree-sitter mode is used, like `go-ts-mode' for \"go\".
 Entries of `agent-shell-markdown-language-mapping' come first."
   :type '(alist :key-type string :value-type string))
 
+(defcustom agent-shell-studio-auto-fold nil
+  "Whether to fold a response when you send the next prompt.
+This also folds all but the latest response of a session restored with
+its history, see `agent-shell-session-restore-verbosity'."
+  :type 'boolean)
+
 ;;;; Faces
 
 ;; Their colors are set from the theme, see `agent-shell-studio--set-faces'.
 
 (defface agent-shell-studio-user '((t :inherit (bold font-lock-keyword-face)))
-  "Your name, above a prompt.")
+  "The icon beside your prompts.")
 
 (defface agent-shell-studio-agent
   '((t :inherit (bold font-lock-function-name-face)))
-  "The agent's name, above a reply.")
+  "The icon beside the agent's responses, and its name in the header.")
 
 (defface agent-shell-studio-muted '((t :inherit shadow))
   "Text that steps back: tool calls, thoughts, details.")
 
 (defface agent-shell-studio-faint '((t :inherit shadow))
   "Lines and table borders.")
+
+(defface agent-shell-studio-prompt '((t :extend t))
+  "The box around your prompts.
+Its background is derived from the theme: darker than the rest, or
+lighter where that is black already.")
 
 (defface agent-shell-studio-arrow
   '((t :inherit agent-shell-studio-muted :family "Symbols Nerd Font Mono"
@@ -163,9 +174,25 @@ Return nil when the colors are not known, as in some terminals."
                                fg bg)
                      '(2))))))
 
+(defun agent-shell-studio--box-color ()
+  "Return a darker color than the theme's background, for prompts.
+Return a lighter one if that is too dark to tell them apart, or nil when
+the color is not known."
+  (when-let* ((bg (color-name-to-rgb (or (face-background 'default nil t) ""))))
+    (let ((light (nth 2 (apply #'color-rgb-to-hsl bg))))
+      (apply #'color-rgb-to-hex
+             (append (seq-map (cond ((> light 0.5) (lambda (c) (* c 0.92)))
+                                    ((> light 0.08) (lambda (c) (* c 0.7)))
+                                    (t (lambda (c) (+ c 0.12))))
+                              bg)
+                     '(2))))))
+
 (defun agent-shell-studio--set-faces (&rest _)
   "Derive the colors of the muted faces from the current theme.
 Faces you customized, or that the theme sets, keep their own."
+  (when-let* ((color (agent-shell-studio--box-color)))
+    (face-spec-set 'agent-shell-studio-prompt
+                   `((t :background ,color :extend t)) 'face-defface-spec))
   (pcase-dolist (`(,face . ,amount) agent-shell-studio--blends)
     (when-let* ((color (agent-shell-studio--blend amount)))
       (face-spec-set face `((t :foreground ,color)) 'face-defface-spec))))
@@ -201,25 +228,133 @@ What follows is then in line with the text around it."
   (concat (agent-shell-studio--icon name face)
           (propertize " " 'display `(space :width ,(agent-shell-studio--gap)))))
 
-;;;; Names
+;;;; Prompts and responses
+
+;; Chat mode draws a name above each prompt and response, between blank
+;; lines.  The names become icons in the left margin, on the first line of
+;; the text: `agent-shell-studio--label' draws them, and
+;; `agent-shell-studio--rows' takes out the lines that would follow.
+
+(defconst agent-shell-studio--margin 2
+  "Width of the left margin, where the icons are.")
+
+(defconst agent-shell-studio--indent "  "
+  "Indentation of the text of prompts and responses.")
+
+(defvar-local agent-shell-studio--boxes nil
+  "Overlays drawing the boxes around prompts.")
+
+(defvar-keymap agent-shell-studio--fold-mouse-map
+  "<mouse-1>" #'agent-shell-studio-toggle-response-at-mouse
+  "<left-margin> <mouse-1>" #'agent-shell-studio-toggle-response-at-mouse)
 
 (defun agent-shell-studio--label (label)
-  "Draw LABEL, for `agent-shell-chat-label-function'.
-A line to the right edge follows your name, starting a new turn."
-  (let* ((user (eq (map-elt label :role) 'user))
-         (face (if user 'agent-shell-studio-user 'agent-shell-studio-agent)))
-    (concat
-     (agent-shell-studio--icon-column (if user "nf-cod-account" "nf-cod-sparkle") face)
-     (propertize (if user agent-shell-studio-user-name (map-elt label :text))
-                 'face face)
-     (when (map-elt label :steered)
-       (propertize " added while working" 'face 'agent-shell-studio-muted))
-     (when user
-       (concat
-        (propertize " " 'face 'default)
-        (propertize " " 'display '(space :align-to right)
-                    'face '(:inherit agent-shell-studio-faint
-                                     :strike-through t)))))))
+  "Draw LABEL as an icon, for `agent-shell-chat-label-function'.
+The icon of a folded response is followed by a line about it."
+  (let* ((role (map-elt label :role))
+         (start (map-elt label :prompt-start))
+         (icon (if (eq role 'user)
+                   (agent-shell-studio--icon "nf-cod-account" 'agent-shell-studio-user)
+                 (agent-shell-studio--icon "nf-cod-sparkle" 'agent-shell-studio-agent))))
+    (if (not (derived-mode-p 'agent-shell-mode))
+        ;; The minibuffer has no margin.
+        icon
+      (let* ((button (lambda (text)
+                       (if (and start (eq role 'agent))
+                           (propertize
+                            text 'keymap agent-shell-studio--fold-mouse-map
+                            'help-echo "mouse-1: fold or unfold this response")
+                         text)))
+             (fold (and start (eq role 'agent) (agent-shell-studio--fold-of start)))
+             ;; The name is still there for what reads or copies it.
+             (text (propertize (map-elt label :text)
+                               'display `((margin left-margin) ,(funcall button icon))
+                               'agent-shell-studio-role (if start role 'live))))
+        (concat text
+                (when (map-elt label :steered)
+                  (concat (propertize (concat agent-shell-studio--indent
+                                              "added while working")
+                                      'face '(agent-shell-studio-muted
+                                              agent-shell-studio-prompt))
+                          (propertize " " 'face 'agent-shell-studio-prompt
+                                      'display '(space :align-to right))
+                          "\n"))
+                (when fold
+                  (funcall button (overlay-get fold 'agent-shell-studio-line))))))))
+
+(defun agent-shell-studio--box-edge ()
+  "Return a thin line in the color of the box around a prompt."
+  (propertize "\n" 'face '(:inherit agent-shell-studio-prompt :height 0.4)
+              'agent-shell-studio-edge t))
+
+(defun agent-shell-studio--rows (split text)
+  "Return the rows that draw TEXT, a label with blank lines around it.
+Around advice of SPLIT, `agent-shell-chat--label-rows'.  What follows a
+label of this package is put on its line, instead of below it."
+  (let ((start (text-property-not-all 0 (length text)
+                                      'agent-shell-studio-role nil text)))
+    (if (not start)
+        (funcall split text)
+      (let ((user (eq (get-text-property start 'agent-shell-studio-role text) 'user))
+            (label (string-remove-suffix "\n\n" (substring text start))))
+        (append (funcall split (substring text 0 start))
+                ;; Not for the prompt being written, which has no box.
+                (when user
+                  (list (agent-shell-studio--box-edge)))
+                (funcall split
+                         (if user
+                             (concat label (propertize agent-shell-studio--indent
+                                                       'face 'agent-shell-studio-prompt))
+                           label)))))))
+
+(defun agent-shell-studio--draw-boxes ()
+  "Draw a box around each prompt that was sent."
+  (let ((old agent-shell-studio--boxes) boxes)
+    (dolist (response (agent-shell-studio--responses))
+      (let* ((start (map-elt response :input-start))
+             (end (save-excursion
+                    (goto-char start)
+                    (skip-chars-forward " \t\n")
+                    (goto-char (+ (point) (length (map-elt response :prompt))))
+                    ;; In a restored session, a hidden marker comes before
+                    ;; the end of the line.
+                    (when (get-text-property (point) 'shell-maker--marker)
+                      (goto-char (next-single-property-change
+                                  (point) 'shell-maker--marker nil (point-max))))
+                    (skip-chars-forward " \t")
+                    (if (eq (char-after) ?\n) (1+ (point)) (point))))
+             (box (or (pop old) (make-overlay start end nil t)))
+             (indent (propertize agent-shell-studio--indent
+                                 'face 'agent-shell-studio-prompt)))
+        (move-overlay box start end)
+        (pcase-dolist (`(,property . ,value)
+                       `((face . agent-shell-studio-prompt)
+                         (line-prefix . ,indent)
+                         (wrap-prefix . ,indent)
+                         (priority . 50)
+                         (evaporate . t)
+                         (after-string . ,(when (eq (char-before end) ?\n)
+                                            (agent-shell-studio--box-edge)))))
+          (unless (equal-including-properties (overlay-get box property) value)
+            (overlay-put box property value)))
+        (push box boxes)))
+    (mapc #'delete-overlay old)
+    (setq agent-shell-studio--boxes (nreverse boxes))))
+
+(defun agent-shell-studio--draw (&optional from)
+  "Finish drawing prompts and responses, after `agent-shell-chat--relabel'.
+That is only for the latest response when FROM is non-nil, which needs
+nothing more."
+  (when (and agent-shell-studio--subscription (not from))
+    (save-excursion
+      (agent-shell-studio--draw-boxes)
+      (agent-shell-studio--place-folds))))
+
+(defun agent-shell-studio--set-margin (width)
+  "Make the left margin of the current buffer WIDTH columns wide."
+  (setq left-margin-width width)
+  (dolist (window (get-buffer-window-list nil nil t))
+    (set-window-margins window width (cdr (window-margins window)))))
 
 ;;;; Tool calls
 
@@ -247,10 +382,409 @@ failed has a color, and one that failed also says so."
           (name (pcase kind
                   ("execute" "Command")
                   (_ (capitalize (string-replace "_" " " kind))))))
-      (concat (agent-shell-studio--icon-column icon face)
-              (propertize (concat name
-                                  (when (equal status "failed") " failed"))
-                          'font-lock-face face)))))
+      ;; The property is for counting the tool calls of a turn.
+      (propertize
+       (concat (agent-shell-studio--icon-column icon face)
+               (propertize (concat name
+                                   (when (equal status "failed") " failed"))
+                           'font-lock-face face))
+       'agent-shell-studio-tool (or status "pending")))))
+
+;;;; Folding
+
+;; A response is all that follows a prompt, up to the next one.  Those of the
+;; latest turn cannot be folded: that is where everything new is drawn, also
+;; after the agent has finished.
+;;
+;; A folded response keeps its text.  An overlay hides it, and
+;; `agent-shell-studio--label' draws a line about it after the icon.
+
+(defvar-local agent-shell-studio--folds nil
+  "Overlays hiding the folded responses of this buffer.")
+
+(defvar-local agent-shell-studio--search-opened nil
+  "Markers at the prompts of the responses the current search unfolded.")
+
+(defvar-local agent-shell-studio--auto-folded nil
+  "Marker at the latest prompt when responses were last folded automatically.")
+
+(defvar-local agent-shell-studio--last-point nil
+  "Where point was after the last command.")
+
+(defvar-keymap agent-shell-studio-fold-line-map
+  :doc "Keymap on the line of a folded response."
+  "RET" #'agent-shell-studio-toggle-response)
+
+(defun agent-shell-studio--fold-of (start)
+  "Return the overlay folding the response to the prompt at START, or nil."
+  (seq-find (lambda (fold)
+              (and (overlay-buffer fold)
+                   (= start (overlay-get fold 'agent-shell-studio-prompt))))
+            agent-shell-studio--folds))
+
+(defun agent-shell-studio--responses ()
+  "Return the prompts sent in the current buffer, with their responses.
+Each is an alist with the :start, :input-start and text of the :prompt,
+the :end of the response, and whether it is :foldable."
+  (let* ((ranges (agent-shell-prompt-ranges))
+         (live (car (last ranges)))
+         (latest t)
+         responses)
+    ;; The last prompt is the one to type at, unless it was just sent.
+    (when (and live (not (get-text-property
+                          (min (map-elt live :input-end) (1- (point-max)))
+                          'shell-maker--marker)))
+      (setq ranges (butlast ranges)))
+    (dolist (range ranges)
+      (let ((prompt (string-trim (buffer-substring-no-properties
+                                  (map-elt range :input-start)
+                                  (map-elt range :input-end)))))
+        (unless (string-empty-p prompt)
+          (when responses
+            (setf (map-elt (car responses) :end) (map-elt range :prompt-start)))
+          (push (list (cons :start (map-elt range :prompt-start))
+                      (cons :input-start (map-elt range :input-start))
+                      (cons :prompt prompt)
+                      (cons :end (point-max))
+                      (cons :foldable nil))
+                responses))))
+    ;; A prompt added to a running turn does not start another one.
+    (dolist (response responses)
+      (if latest
+          (unless (get-text-property (map-elt response :input-start)
+                                     'agent-shell-steer-prefix)
+            (setq latest nil))
+        (setf (map-elt response :foldable) t)))
+    (nreverse responses)))
+
+(defun agent-shell-studio--foldable ()
+  "Return the responses that can be folded."
+  (seq-filter (lambda (response) (map-elt response :foldable))
+              (agent-shell-studio--responses)))
+
+(defun agent-shell-studio--response-at (position responses)
+  "Return which of RESPONSES, or their prompts, is at POSITION, or nil."
+  (seq-find (lambda (response)
+              (and (<= (map-elt response :start) position)
+                   (or (< position (map-elt response :end))
+                       (= position (point-max)))))
+            (reverse responses)))
+
+(defun agent-shell-studio--tool-counts (start end)
+  "Return how many tool calls are between START and END, and how many failed."
+  (let ((position start) (seen (make-hash-table :test #'equal)))
+    (while (< position end)
+      (when-let* ((status (get-text-property position 'agent-shell-studio-tool))
+                  (id (map-elt (get-text-property position 'agent-shell-ui-state)
+                               :qualified-id)))
+        (puthash id status seen))
+      (setq position (next-single-property-change
+                      position 'agent-shell-studio-tool nil end)))
+    (cons (hash-table-count seen)
+          (seq-count (lambda (status) (equal status "failed"))
+                     (hash-table-values seen)))))
+
+(defun agent-shell-studio--last-message (start end)
+  "Return the first line of the last message between START and END, or nil."
+  (let ((position end) message)
+    (while (and (not message) (> position start))
+      (let ((next (previous-single-property-change
+                   position 'agent-shell-ui-state nil start)))
+        (when-let* ((id (map-elt (get-text-property next 'agent-shell-ui-state)
+                                 :qualified-id))
+                    ((string-suffix-p "agent_message_chunk" id)))
+          (setq message (car (split-string
+                              (buffer-substring-no-properties next position)
+                              "\n" t "[ \t]+"))))
+        (setq position next)))
+    message))
+
+(defun agent-shell-studio--fold-line (response)
+  "Return the line shown for RESPONSE when folded."
+  (pcase-let* ((start (map-elt response :start))
+               (end (map-elt response :end))
+               (`(,tools . ,failed) (agent-shell-studio--tool-counts start end))
+               (summary
+                (concat
+                 (when (> tools 0)
+                   (propertize (format "  %d tool call%s" tools (if (= tools 1) "" "s"))
+                               'face 'agent-shell-studio-muted))
+                 (when (> failed 0)
+                   (concat (propertize ", " 'face 'agent-shell-studio-muted)
+                           (propertize (format "%d failed" failed)
+                                       'face 'agent-shell-studio-failed)))))
+               (window (get-buffer-window nil t))
+               (width (- (if window (window-width window) 80)
+                         (string-width summary) 4))
+               (message (or (agent-shell-studio--last-message start end) "No message")))
+    (concat (propertize (agent-shell-studio--icon-column
+                         "nf-cod-chevron_right" 'agent-shell-studio-muted)
+                        'cursor t)
+            (propertize (truncate-string-to-width message (max 10 width) nil nil "…")
+                        'face 'agent-shell-studio-muted)
+            summary "\n")))
+
+(defun agent-shell-studio--icon-overlay (role start end)
+  "Return the overlay with the icon of ROLE between START and END, or nil."
+  (seq-find (lambda (overlay)
+              (when-let* ((text (overlay-get overlay 'before-string)))
+                (and (overlay-get overlay 'agent-shell-chat--tag)
+                     (text-property-any 0 (length text)
+                                        'agent-shell-studio-role role text))))
+            (overlays-in start end)))
+
+(defun agent-shell-studio--place-folds ()
+  "Make the folds hide what is after the icon of their response."
+  (setq agent-shell-studio--folds
+        (seq-filter #'overlay-buffer agent-shell-studio--folds))
+  (when agent-shell-studio--folds
+    (dolist (response (agent-shell-studio--responses))
+      (when-let* ((fold (agent-shell-studio--fold-of (map-elt response :start)))
+                  (end (map-elt response :end))
+                  (icon (agent-shell-studio--icon-overlay
+                         'agent (map-elt response :input-start) end)))
+        (move-overlay (overlay-get fold 'agent-shell-studio-head)
+                      (overlay-start icon) (overlay-end icon))
+        ;; Keep one blank line.  It is the end of the line before the prompt,
+        ;; unless the prompt starts with a blank line of its own.
+        (move-overlay
+         fold (overlay-end icon)
+         (max (overlay-end icon)
+              (if (seq-some (lambda (overlay)
+                              (and (= (overlay-start overlay) end)
+                                   (eq (overlay-get overlay 'agent-shell-chat--tag)
+                                       'me-label)
+                                   (equal-including-properties
+                                    (overlay-get overlay 'display)
+                                    (agent-shell-studio--box-edge))))
+                            (overlays-in end (1+ end)))
+                  (1- end)
+                end)))))))
+
+(defun agent-shell-studio--hide (fold hide)
+  "Hide the text under the overlay FOLD if HIDE is non-nil, else show it."
+  (overlay-put fold 'invisible hide)
+  ;; What chat mode draws there has a `display' too, which would show.
+  (overlay-put fold 'display (and hide "")))
+
+(defun agent-shell-studio--fold (responses fold)
+  "Fold RESPONSES, or unfold them if FOLD is nil."
+  (dolist (response responses)
+    (let* ((start (map-elt response :start))
+           (end (map-elt response :end))
+           (overlay (agent-shell-studio--fold-of start)))
+      (cond
+       ((and overlay (not fold))
+        (delete-overlay (overlay-get overlay 'agent-shell-studio-head))
+        (delete-overlay overlay))
+       ;; A response with no icon is empty.
+       ((and fold (not overlay) (map-elt response :foldable)
+             (agent-shell-studio--icon-overlay
+              'agent (map-elt response :input-start) end))
+        (let ((overlay (make-overlay (1- end) end nil t))
+              (head (make-overlay (1- end) end nil t)))
+          (overlay-put head 'keymap agent-shell-studio-fold-line-map)
+          (overlay-put head 'evaporate t)
+          ;; The line is drawn on text agent-shell hides.  Any value that is
+          ;; not in `buffer-invisibility-spec' lets point rest there.
+          (overlay-put head 'invisible 'agent-shell-studio-shown)
+          (overlay-put overlay 'agent-shell-studio-head head)
+          (overlay-put overlay 'agent-shell-studio-prompt (copy-marker start t))
+          (overlay-put overlay 'agent-shell-studio-line
+                       (agent-shell-studio--fold-line response))
+          (overlay-put overlay 'priority 1000)
+          (overlay-put overlay 'evaporate t)
+          (overlay-put overlay 'isearch-open-invisible #'agent-shell-studio--open-fold)
+          (overlay-put overlay 'isearch-open-invisible-temporary
+                       (lambda (overlay hide)
+                         (agent-shell-studio--hide overlay (and hide t))))
+          (agent-shell-studio--hide overlay t)
+          (push overlay agent-shell-studio--folds))))))
+  (agent-shell-chat--relabel)
+  (agent-shell-studio--leave-folds))
+
+(defun agent-shell-studio--fold-start (fold)
+  "Return where the line of the overlay FOLD is."
+  (or (overlay-start (overlay-get fold 'agent-shell-studio-head))
+      (overlay-start fold)))
+
+(defun agent-shell-studio--leave-folds ()
+  "Move point out of folded text, to the line of its response.
+Do so in every window showing the buffer."
+  (dolist (fold agent-shell-studio--folds)
+    (when (overlay-buffer fold)
+      (let ((line (agent-shell-studio--fold-start fold))
+            (inside (lambda (position)
+                      (and (<= (overlay-start fold) position)
+                           (< position (overlay-end fold))))))
+        (when (funcall inside (point))
+          (goto-char line))
+        (dolist (window (get-buffer-window-list nil nil t))
+          (when (funcall inside (window-point window))
+            (set-window-point window line)))))))
+
+(defun agent-shell-studio--skip-fold ()
+  "Move point out of the folded text a command moved it into.
+For `post-command-hook'.  Coming from the line of the response, go past it."
+  (when-let* ((fold (seq-find (lambda (fold)
+                                (and (overlay-buffer fold)
+                                     (overlay-get fold 'invisible)
+                                     (< (overlay-start fold) (point)
+                                        (overlay-end fold))))
+                              agent-shell-studio--folds))
+              (line (agent-shell-studio--fold-start fold)))
+    (goto-char (if (and agent-shell-studio--last-point
+                        (<= line agent-shell-studio--last-point
+                            (overlay-start fold)))
+                   (overlay-end fold)
+                 line)))
+  (setq agent-shell-studio--last-point (point)))
+
+(defun agent-shell-studio--open-fold (fold)
+  "Unfold the response the overlay FOLD hides."
+  (agent-shell-studio--fold
+   `(((:start . ,(marker-position (overlay-get fold 'agent-shell-studio-prompt)))))
+   nil))
+
+;; agent-shell has its own way of opening what a search finds, which only
+;; knows about its own folds.
+
+(defun agent-shell-studio--search-filter (filter beg end)
+  "Unfold the response with the match from BEG to END, then call FILTER.
+Around advice of `isearch-filter-predicate'."
+  (when-let* (((eq search-invisible 'open))
+              (fold (seq-find (lambda (fold)
+                                (and (overlay-buffer fold)
+                                     (< (overlay-start fold) end)
+                                     (< beg (overlay-end fold))))
+                              agent-shell-studio--folds)))
+    (save-match-data
+      (save-excursion
+        (push (copy-marker (overlay-get fold 'agent-shell-studio-prompt))
+              agent-shell-studio--search-opened)
+        (agent-shell-studio--open-fold fold))))
+  (funcall filter beg end))
+
+(defun agent-shell-studio--search-end ()
+  "Fold what the search unfolded again, but the response where it ended."
+  (when agent-shell-studio--search-opened
+    (let* ((responses (agent-shell-studio--responses))
+           (here (agent-shell-studio--response-at (point) responses)))
+      (agent-shell-studio--fold
+       (seq-filter (lambda (response)
+                     (and (not (eq response here))
+                          (seq-some (lambda (marker)
+                                      (= marker (map-elt response :start)))
+                                    agent-shell-studio--search-opened)))
+                   responses)
+       t)
+      (setq agent-shell-studio--search-opened nil))))
+
+(defun agent-shell-studio--auto-fold (buffer)
+  "Fold the previous responses of BUFFER, for `agent-shell-studio-auto-fold'.
+Only those since the last time, so that one you unfold stays so."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when-let* (((and agent-shell-studio-auto-fold agent-shell-chat-mode))
+                  (responses (agent-shell-studio--foldable))
+                  (latest (map-elt (car (last responses)) :end))
+                  (seen (or agent-shell-studio--auto-folded (point-min-marker)))
+                  ((< seen latest)))
+        (setq agent-shell-studio--auto-folded (copy-marker latest t))
+        (agent-shell-studio--fold
+         (seq-filter (lambda (response) (<= seen (map-elt response :start)))
+                     responses)
+         t)))))
+
+(defun agent-shell-studio--on-event (event)
+  "Fold previous responses after EVENT, if it can start a new turn."
+  (when (memq (map-elt event :event) '(input-submitted session-restored))
+    ;; Let agent-shell draw the prompt first.
+    (run-at-time 0 nil #'agent-shell-studio--auto-fold (current-buffer))))
+
+(defun agent-shell-studio--check-folding ()
+  "Signal an error if responses cannot be folded in the current buffer."
+  (unless (derived-mode-p 'agent-shell-mode)
+    (user-error "Not in an agent-shell conversation"))
+  (unless (and agent-shell-studio-mode agent-shell-chat-mode)
+    (user-error "Folding needs `agent-shell-studio-mode' and `agent-shell-chat-mode'")))
+
+(defun agent-shell-studio-toggle-response ()
+  "Fold the response at point to one line, or unfold it.
+On a prompt, do so for the response to it.  The latest response always
+stays open."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-studio--check-folding)
+  (let ((response (or (agent-shell-studio--response-at
+                       (point) (agent-shell-studio--responses))
+                      (user-error "No response here"))))
+    (unless (map-elt response :foldable)
+      (user-error "The latest response stays open"))
+    (agent-shell-studio--fold
+     (list response)
+     (not (agent-shell-studio--fold-of (map-elt response :start))))))
+
+(defun agent-shell-studio-toggle-response-at-mouse (event)
+  "Fold or unfold the response whose icon is clicked in EVENT."
+  (interactive "e")
+  (let ((end (event-end event)))
+    (with-selected-window (posn-window end)
+      (goto-char (posn-point end))
+      (agent-shell-studio-toggle-response))))
+
+(defun agent-shell-studio-toggle-all-responses ()
+  "Fold every response but the latest, or unfold them if all are folded."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-studio--check-folding)
+  (let ((responses (or (agent-shell-studio--foldable)
+                       (user-error "No previous responses"))))
+    (agent-shell-studio--fold
+     responses
+     (not (seq-every-p (lambda (response)
+                         (agent-shell-studio--fold-of (map-elt response :start)))
+                       responses)))))
+
+;;;; Conversations
+
+(defvar-local agent-shell-studio--subscription nil
+  "Subscription to the events of this session, while it is drawn our way.")
+
+(defun agent-shell-studio--setup-chat ()
+  "Draw prompts and responses in the current conversation.
+For `agent-shell-chat-mode-hook'."
+  (agent-shell-studio--teardown-chat)
+  (when agent-shell-chat-mode
+    (setq agent-shell-studio--subscription
+          (agent-shell-subscribe-to :shell-buffer (current-buffer)
+                                    :on-event #'agent-shell-studio--on-event))
+    (agent-shell-studio--set-margin agent-shell-studio--margin)
+    ;; By default, text is hidden by any value of `invisible'.
+    (when (eq buffer-invisibility-spec t)
+      (setq buffer-invisibility-spec '(t)))
+    (add-function :around (local 'isearch-filter-predicate)
+                  #'agent-shell-studio--search-filter)
+    (add-hook 'isearch-mode-end-hook #'agent-shell-studio--search-end nil t)
+    (add-hook 'post-command-hook #'agent-shell-studio--skip-fold nil t)
+    (agent-shell-studio--draw)))
+
+(defun agent-shell-studio--teardown-chat ()
+  "Undo `agent-shell-studio--setup-chat', unfolding every response."
+  (when agent-shell-studio--subscription
+    (agent-shell-unsubscribe :subscription agent-shell-studio--subscription)
+    (setq agent-shell-studio--subscription nil)
+    (dolist (fold agent-shell-studio--folds)
+      (delete-overlay (overlay-get fold 'agent-shell-studio-head))
+      (delete-overlay fold))
+    (mapc #'delete-overlay agent-shell-studio--boxes)
+    (setq agent-shell-studio--folds nil
+          agent-shell-studio--boxes nil)
+    (agent-shell-studio--set-margin (default-value 'left-margin-width))
+    (remove-function (local 'isearch-filter-predicate)
+                     #'agent-shell-studio--search-filter)
+    (remove-hook 'isearch-mode-end-hook #'agent-shell-studio--search-end t)
+    (remove-hook 'post-command-hook #'agent-shell-studio--skip-fold t)))
 
 ;;;; Code blocks
 
@@ -426,10 +960,14 @@ What does not fit is left out, the least important first."
 
 ;;;; Mode
 
-;; Three things used here are not part of agent-shell's public interface, so
+;; Some things used here are not part of agent-shell's public interface, so
 ;; an update of it may break them: the function that draws the header (below),
-;; `agent-shell--state' (for the usage) and
-;; `agent-shell--update-header-and-mode-line' (to redraw the header).
+;; `agent-shell--state' (for the usage),
+;; `agent-shell--update-header-and-mode-line' (to redraw the header) and, for
+;; prompts and responses, `agent-shell-chat--relabel',
+;; `agent-shell-chat--label-rows', the overlays they make, and the properties
+;; `agent-shell-ui-state', `agent-shell-steer-prefix' and
+;; `shell-maker--marker'.
 ;; Everything else uses documented functions, options and faces.
 
 (defconst agent-shell-studio--header-function
@@ -514,10 +1052,14 @@ What does not fit is left out, the least important first."
         (set-default option value))))
   (advice-add agent-shell-studio--header-function
               :around #'agent-shell-studio--render-header)
+  (advice-add 'agent-shell-chat--label-rows
+              :around #'agent-shell-studio--rows)
+  (advice-add 'agent-shell-chat--relabel :after #'agent-shell-studio--draw)
   (add-hook 'agent-shell-markdown-render-functions
             #'agent-shell-studio--add-languages)
   (dolist (hook agent-shell-studio--hooks)
     (add-hook hook #'agent-shell-studio--setup))
+  (add-hook 'agent-shell-chat-mode-hook #'agent-shell-studio--setup-chat)
   (agent-shell-studio--refresh #'agent-shell-studio--setup))
 
 (defun agent-shell-studio--disable ()
@@ -528,12 +1070,17 @@ What does not fit is left out, the least important first."
   (setq agent-shell-studio--saved nil)
   (advice-remove agent-shell-studio--header-function
                  #'agent-shell-studio--render-header)
+  (advice-remove 'agent-shell-chat--label-rows #'agent-shell-studio--rows)
+  (advice-remove 'agent-shell-chat--relabel #'agent-shell-studio--draw)
   (remove-hook 'agent-shell-markdown-render-functions
                #'agent-shell-studio--add-languages)
   (agent-shell-studio--remove-languages)
   (dolist (hook agent-shell-studio--hooks)
     (remove-hook hook #'agent-shell-studio--setup))
-  (agent-shell-studio--refresh #'agent-shell-studio--teardown))
+  (remove-hook 'agent-shell-chat-mode-hook #'agent-shell-studio--setup-chat)
+  (agent-shell-studio--refresh (lambda ()
+                                 (agent-shell-studio--teardown)
+                                 (agent-shell-studio--teardown-chat))))
 
 ;;;###autoload
 (define-minor-mode agent-shell-studio-mode

@@ -3,6 +3,8 @@
 
 Used by the tests, and to look at the package without a real agent. A prompt
 with "wait" in it stops while a tool runs; one with "ask" asks for permission.
+A prompt added to a waiting turn finishes it. A session that is loaded has three
+turns.
 """
 import json
 import sys
@@ -83,11 +85,14 @@ def turn(prompt, n):
 
 def main():
     turns = 0
+    waiting = None
     for line in sys.stdin:
         message = json.loads(line)
         method, id = message.get("method"), message.get("id")
         if method == "initialize":
-            send(id=id, result={"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []})
+            send(id=id, result={
+                "protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+                "authMethods": [], "_meta": {"steering": {"supported": True}}})
         elif method == "session/new":
             send(id=id, result={
                 "sessionId": SESSION,
@@ -100,6 +105,19 @@ def main():
             prompt = " ".join(b.get("text", "") for b in message["params"]["prompt"])
             if turn(prompt, turns):
                 send(id=id, result={"stopReason": "end_turn"})
+            else:
+                waiting = id
+        elif method == "session/load":
+            for n, prompt in enumerate(["Old one", "Old two", "Old three"], 1):
+                update("user_message_chunk", content={"type": "text", "text": prompt})
+                turn(prompt, f"old{n}")
+            send(id=id, result={})
+        elif method == "_session/steering":
+            send(id=id, result={"outcome": "injected"})
+            time.sleep(0.2)
+            tool(f"{turns}-e", "read", "Read more")
+            say("Done.")
+            send(id=waiting, result={"stopReason": "end_turn"})
         elif method and id is not None:
             send(id=id, result={})
 
