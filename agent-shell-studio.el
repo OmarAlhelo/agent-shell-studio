@@ -30,6 +30,7 @@
 ;; - color in the activity means something: running or failed
 ;; - a one-line header with the model, mode, context used and status
 ;; - code blocks have syntax colors in more languages
+;; - previous turns fold to one line
 ;;
 ;;   (agent-shell-studio-mode 1)
 ;;
@@ -48,6 +49,7 @@
 (require 'seq)
 (require 'subr-x)
 
+(defvar agent-shell-studio-mode)
 (defvar global-hl-line-mode)
 (defvar treesit-auto-install-grammar)
 (defvar warning-suppress-log-types)
@@ -106,6 +108,12 @@ A language not listed uses the mode named after it.  When there is no
 such mode, its tree-sitter mode is used, like `go-ts-mode' for \"go\".
 Entries of `agent-shell-markdown-language-mapping' come first."
   :type '(alist :key-type string :value-type string))
+
+(defcustom agent-shell-studio-auto-fold nil
+  "Whether to fold a turn when you send the next prompt.
+This also folds all but the latest turn of a session restored with its
+history, see `agent-shell-session-restore-verbosity'."
+  :type 'boolean)
 
 ;;;; Faces
 
@@ -206,6 +214,17 @@ What follows is then in line with the text around it."
 (defun agent-shell-studio--label (label)
   "Draw LABEL, for `agent-shell-chat-label-function'.
 A line to the right edge follows your name, starting a new turn."
+  (if-let* ((start (map-elt label :prompt-start))
+            (fold (agent-shell-studio--fold-of start)))
+      (agent-shell-studio--fold-button (overlay-get fold 'agent-shell-studio-line))
+    (let ((name (agent-shell-studio--name label)))
+      ;; Only a prompt that starts a turn can be folded.
+      (if (and start (not (map-elt label :steered)))
+          (agent-shell-studio--fold-button name)
+        name))))
+
+(defun agent-shell-studio--name (label)
+  "Return the name LABEL stands for, with its icon."
   (let* ((user (eq (map-elt label :role) 'user))
          (face (if user 'agent-shell-studio-user 'agent-shell-studio-agent)))
     (concat
@@ -247,10 +266,368 @@ failed has a color, and one that failed also says so."
           (name (pcase kind
                   ("execute" "Command")
                   (_ (capitalize (string-replace "_" " " kind))))))
-      (concat (agent-shell-studio--icon-column icon face)
-              (propertize (concat name
-                                  (when (equal status "failed") " failed"))
-                          'font-lock-face face)))))
+      ;; The property is for counting the tool calls of a turn.
+      (propertize
+       (concat (agent-shell-studio--icon-column icon face)
+               (propertize (concat name
+                                   (when (equal status "failed") " failed"))
+                           'font-lock-face face))
+       'agent-shell-studio-tool (or status "pending")))))
+
+;;;; Folding
+
+;; A turn is a prompt and all that follows it, up to the next prompt.  The
+;; latest one cannot be folded: it is where everything new is drawn, also
+;; after the agent has finished.
+;;
+;; A folded turn keeps its text.  An overlay hides all but the name above
+;; the prompt, and that name is drawn as a line about the turn instead, by
+;; `agent-shell-studio--label'.
+
+(defvar-local agent-shell-studio--folds nil
+  "Overlays hiding the folded turns of this buffer.")
+
+(defvar-local agent-shell-studio--search-opened nil
+  "Markers at the prompts of the turns the current search unfolded.")
+
+(defvar-local agent-shell-studio--auto-folded nil
+  "Marker at the latest prompt when turns were last folded automatically.")
+
+(defvar-local agent-shell-studio--subscription nil
+  "Subscription to the events of this session.")
+
+(defvar-keymap agent-shell-studio-fold-line-map
+  :doc "Keymap on the line of a folded turn."
+  "RET" #'agent-shell-studio-toggle-turn)
+
+(defvar-keymap agent-shell-studio--fold-mouse-map
+  "<mouse-1>" #'agent-shell-studio-toggle-turn-at-mouse)
+
+(defun agent-shell-studio--fold-button (text)
+  "Return TEXT, folding or unfolding its turn when clicked."
+  (propertize text 'keymap agent-shell-studio--fold-mouse-map
+              'mouse-face 'highlight
+              'help-echo "mouse-1: fold or unfold this turn"))
+
+(defun agent-shell-studio--fold-of (start)
+  "Return the overlay folding the turn whose prompt is at START, or nil."
+  (seq-find (lambda (fold)
+              (and (overlay-buffer fold)
+                   (= start (overlay-get fold 'agent-shell-studio-turn))))
+            agent-shell-studio--folds))
+
+(defun agent-shell-studio--turns ()
+  "Return the turns of the current buffer, the latest last.
+Each is an alist with where it starts and ends, and its :prompt."
+  (let* ((ranges (agent-shell-prompt-ranges))
+         (live (car (last ranges)))
+         turns)
+    ;; The last prompt is the one to type at, unless it was just sent.
+    (when (and live (not (get-text-property
+                          (min (map-elt live :input-end) (1- (point-max)))
+                          'shell-maker--marker)))
+      (setq ranges (butlast ranges)))
+    (dolist (range ranges)
+      (let ((prompt (string-trim (buffer-substring-no-properties
+                                  (map-elt range :input-start)
+                                  (map-elt range :input-end)))))
+        ;; A prompt added to a running turn does not start another one.
+        (unless (or (string-empty-p prompt)
+                    (get-text-property (map-elt range :input-start)
+                                       'agent-shell-steer-prefix))
+          (when turns
+            (setf (map-elt (car turns) :end) (map-elt range :prompt-start)))
+          (push (list (cons :start (map-elt range :prompt-start))
+                      (cons :prompt prompt)
+                      (cons :end (point-max)))
+                turns))))
+    (nreverse turns)))
+
+(defun agent-shell-studio--turn-at (position turns)
+  "Return which of TURNS is at POSITION, or nil."
+  (seq-find (lambda (turn)
+              (and (<= (map-elt turn :start) position)
+                   (or (< position (map-elt turn :end))
+                       (= position (point-max)))))
+            (reverse turns)))
+
+(defun agent-shell-studio--tool-counts (start end)
+  "Return how many tool calls are between START and END, and how many failed."
+  (let ((position start) (seen (make-hash-table :test #'equal)))
+    (while (< position end)
+      (when-let* ((status (get-text-property position 'agent-shell-studio-tool))
+                  (id (map-elt (get-text-property position 'agent-shell-ui-state)
+                               :qualified-id)))
+        (puthash id status seen))
+      (setq position (next-single-property-change
+                      position 'agent-shell-studio-tool nil end)))
+    (cons (hash-table-count seen)
+          (seq-count (lambda (status) (equal status "failed"))
+                     (hash-table-values seen)))))
+
+(defun agent-shell-studio--fold-line (turn)
+  "Return the line shown for TURN when folded."
+  (pcase-let* ((`(,tools . ,failed) (agent-shell-studio--tool-counts
+                                     (map-elt turn :start) (map-elt turn :end)))
+               (summary
+                (concat
+                 (when (> tools 0)
+                   (propertize (format "  %d tool call%s" tools (if (= tools 1) "" "s"))
+                               'face 'agent-shell-studio-muted))
+                 (when (> failed 0)
+                   (concat (propertize ", " 'face 'agent-shell-studio-muted)
+                           (propertize (format "%d failed" failed)
+                                       'face 'agent-shell-studio-failed)))))
+               (window (get-buffer-window nil t))
+               (width (- (if window (window-width window) 80)
+                         (string-width summary) 4))
+               (prompt (car (split-string (map-elt turn :prompt) "\n"))))
+    (concat (propertize (agent-shell-studio--icon-column
+                         "nf-cod-chevron_right" 'agent-shell-studio-muted)
+                        'cursor t)
+            (propertize (truncate-string-to-width prompt (max 10 width) nil nil "…")
+                        'face 'default)
+            summary)))
+
+(defun agent-shell-studio--name-overlay (start)
+  "Return the overlay drawing the name above the prompt at START, or nil."
+  (seq-find (lambda (overlay)
+              (let ((name (overlay-get overlay 'before-string)))
+                (and (eq (overlay-get overlay 'agent-shell-chat--tag) 'me-label)
+                     name (not (string-blank-p name)))))
+            (overlays-in (max (point-min) (1- start))
+                         (1+ (next-single-property-change
+                              start 'field nil (point-max))))))
+
+(defun agent-shell-studio--redraw-folds (turns)
+  "Draw the names of TURNS again, and hide the text of those folded."
+  (setq agent-shell-studio--folds
+        (seq-filter #'overlay-buffer agent-shell-studio--folds))
+  (agent-shell-chat--relabel)
+  (seq-mapn
+   (lambda (turn next)
+     (when-let* ((fold (agent-shell-studio--fold-of (map-elt turn :start)))
+                 (name (agent-shell-studio--name-overlay (map-elt turn :start)))
+                 (next-name (agent-shell-studio--name-overlay (map-elt next :start))))
+       (let ((start (overlay-end name))
+             (end (overlay-start next-name)))
+         ;; Keep a blank line, except between folded turns.
+         (unless (or (agent-shell-studio--fold-of (map-elt next :start))
+                     (< end (map-elt next :start)))
+           (setq end (1- end)))
+         (move-overlay fold start (max start end))
+         (move-overlay (overlay-get fold 'agent-shell-studio-head)
+                       (map-elt turn :start) start))))
+   turns (cdr turns)))
+
+(defun agent-shell-studio--hide (fold hide)
+  "Hide the text under the overlay FOLD if HIDE is non-nil, else show it."
+  (overlay-put fold 'invisible hide)
+  ;; What chat mode draws there has a `display' too, which would show.
+  (overlay-put fold 'display (and hide "")))
+
+(defun agent-shell-studio--fold (turns fold)
+  "Fold TURNS, or unfold them if FOLD is nil.
+The latest turn is left as it is."
+  (let ((all (agent-shell-studio--turns)))
+    (dolist (turn turns)
+      (let* ((start (map-elt turn :start))
+             (overlay (agent-shell-studio--fold-of start)))
+        (cond
+         ((and overlay (not fold))
+          (delete-overlay (overlay-get overlay 'agent-shell-studio-head))
+          (delete-overlay overlay))
+         ((and fold (not overlay)
+               (not (= start (map-elt (car (last all)) :start))))
+          (let ((overlay (make-overlay start (map-elt turn :end) nil t))
+                (head (make-overlay start (1+ start) nil t)))
+            (overlay-put head 'keymap agent-shell-studio-fold-line-map)
+            (overlay-put head 'evaporate t)
+            (overlay-put overlay 'agent-shell-studio-head head)
+            (overlay-put overlay 'agent-shell-studio-turn (copy-marker start t))
+            (overlay-put overlay 'agent-shell-studio-line
+                         (agent-shell-studio--fold-line turn))
+            (overlay-put overlay 'priority 1000)
+            (overlay-put overlay 'evaporate t)
+            (overlay-put overlay 'isearch-open-invisible
+                         #'agent-shell-studio--open-fold)
+            (overlay-put overlay 'isearch-open-invisible-temporary
+                         (lambda (overlay hide)
+                           (agent-shell-studio--hide overlay (and hide t))))
+            (agent-shell-studio--hide overlay t)
+            (push overlay agent-shell-studio--folds))))))
+    (agent-shell-studio--redraw-folds all)
+    (agent-shell-studio--leave-folds)))
+
+(defun agent-shell-studio--leave-folds ()
+  "Move point out of folded text, to the line of its turn.
+Do so in every window showing the buffer."
+  (dolist (fold agent-shell-studio--folds)
+    (when (overlay-buffer fold)
+      (let ((line (marker-position (overlay-get fold 'agent-shell-studio-turn)))
+            (inside (lambda (position)
+                      (and (<= (overlay-start fold) position)
+                           (< position (overlay-end fold))))))
+        (when (funcall inside (point))
+          (goto-char line))
+        (dolist (window (get-buffer-window-list nil nil t))
+          (when (funcall inside (window-point window))
+            (set-window-point window line)))))))
+
+(defvar-local agent-shell-studio--last-point nil
+  "Where point was after the last command.")
+
+(defun agent-shell-studio--skip-fold ()
+  "Move point out of the folded text a command moved it into.
+For `post-command-hook'.  Coming from the line of the turn, go past it."
+  (when-let* ((fold (seq-find (lambda (fold)
+                                (and (overlay-buffer fold)
+                                     (overlay-get fold 'invisible)
+                                     (< (overlay-start fold) (point)
+                                        (overlay-end fold))))
+                              agent-shell-studio--folds))
+              (line (marker-position (overlay-get fold 'agent-shell-studio-turn))))
+    (goto-char (if (and agent-shell-studio--last-point
+                        (<= line agent-shell-studio--last-point
+                            (overlay-start fold)))
+                   (overlay-end fold)
+                 line)))
+  (setq agent-shell-studio--last-point (point)))
+
+(defun agent-shell-studio--open-fold (fold)
+  "Unfold the turn the overlay FOLD hides."
+  (agent-shell-studio--fold
+   `(((:start . ,(marker-position (overlay-get fold 'agent-shell-studio-turn)))))
+   nil))
+
+(defun agent-shell-studio--unfold-all ()
+  "Unfold every turn of the current buffer."
+  (dolist (fold agent-shell-studio--folds)
+    (when-let* ((head (overlay-get fold 'agent-shell-studio-head)))
+      (delete-overlay head))
+    (delete-overlay fold))
+  (setq agent-shell-studio--folds nil))
+
+;; agent-shell has its own way of opening what a search finds, which only
+;; knows about its own folds.
+
+(defun agent-shell-studio--search-filter (filter beg end)
+  "Unfold the turn with the match from BEG to END, then call FILTER.
+Around advice of `isearch-filter-predicate'."
+  (when-let* (((eq search-invisible 'open))
+              (fold (seq-find (lambda (fold)
+                                (and (overlay-buffer fold)
+                                     (< (overlay-start fold) end)
+                                     (< beg (overlay-end fold))))
+                              agent-shell-studio--folds)))
+    (save-match-data
+      (save-excursion
+        (push (copy-marker (overlay-get fold 'agent-shell-studio-turn))
+              agent-shell-studio--search-opened)
+        (agent-shell-studio--open-fold fold))))
+  (funcall filter beg end))
+
+(defun agent-shell-studio--search-end ()
+  "Fold what the search unfolded again, but the turn where it ended."
+  (when agent-shell-studio--search-opened
+    (let* ((turns (agent-shell-studio--turns))
+           (here (agent-shell-studio--turn-at (point) turns)))
+      (agent-shell-studio--fold
+       (seq-filter (lambda (turn)
+                     (and (not (eq turn here))
+                          (seq-some (lambda (marker) (= marker (map-elt turn :start)))
+                                    agent-shell-studio--search-opened)))
+                   turns)
+       t)
+      (setq agent-shell-studio--search-opened nil))))
+
+(defun agent-shell-studio--auto-fold (buffer)
+  "Fold the previous turns of BUFFER, for `agent-shell-studio-auto-fold'.
+Only those before a new latest turn, so that one you unfold stays so."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when-let* (((and agent-shell-studio-auto-fold agent-shell-chat-mode))
+                  (turns (agent-shell-studio--turns))
+                  (latest (map-elt (car (last turns)) :start))
+                  (seen (or agent-shell-studio--auto-folded (point-min-marker)))
+                  ((< seen latest)))
+        (setq agent-shell-studio--auto-folded (copy-marker latest t))
+        (agent-shell-studio--fold
+         (seq-filter (lambda (turn) (<= seen (map-elt turn :start))) (butlast turns))
+         t)))))
+
+(defun agent-shell-studio--on-event (event)
+  "Fold previous turns after EVENT, if it can start a new one."
+  (when (memq (map-elt event :event) '(input-submitted session-restored))
+    ;; Let agent-shell draw the prompt first.
+    (run-at-time 0 nil #'agent-shell-studio--auto-fold (current-buffer))))
+
+(defun agent-shell-studio--setup-folding ()
+  "Let turns be folded in the current conversation, if it shows names.
+For `agent-shell-chat-mode-hook'."
+  (agent-shell-studio--teardown-folding)
+  (when agent-shell-chat-mode
+    (setq agent-shell-studio--subscription
+          (agent-shell-subscribe-to :shell-buffer (current-buffer)
+                                    :on-event #'agent-shell-studio--on-event))
+    (add-function :around (local 'isearch-filter-predicate)
+                  #'agent-shell-studio--search-filter)
+    (add-hook 'isearch-mode-end-hook #'agent-shell-studio--search-end nil t)
+    (add-hook 'post-command-hook #'agent-shell-studio--skip-fold nil t)))
+
+(defun agent-shell-studio--teardown-folding ()
+  "Undo `agent-shell-studio--setup-folding', unfolding every turn."
+  (agent-shell-studio--unfold-all)
+  (when agent-shell-studio--subscription
+    (agent-shell-unsubscribe :subscription agent-shell-studio--subscription)
+    (setq agent-shell-studio--subscription nil))
+  (remove-function (local 'isearch-filter-predicate)
+                   #'agent-shell-studio--search-filter)
+  (remove-hook 'isearch-mode-end-hook #'agent-shell-studio--search-end t)
+  (remove-hook 'post-command-hook #'agent-shell-studio--skip-fold t))
+
+(defun agent-shell-studio--check-folding ()
+  "Signal an error if turns cannot be folded in the current buffer."
+  (unless (derived-mode-p 'agent-shell-mode)
+    (user-error "Not in an agent-shell conversation"))
+  (unless (and agent-shell-studio-mode agent-shell-chat-mode)
+    (user-error "Folding needs `agent-shell-studio-mode' and `agent-shell-chat-mode'")))
+
+(defun agent-shell-studio-toggle-turn ()
+  "Fold the turn at point to one line, or unfold it.
+The latest turn always stays open."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-studio--check-folding)
+  (let* ((turns (agent-shell-studio--turns))
+         (turn (agent-shell-studio--turn-at (point) turns)))
+    (cond
+     ((not turn) (user-error "No turn here"))
+     ((eq turn (car (last turns))) (user-error "The latest turn stays open"))
+     (t (let ((fold (not (agent-shell-studio--fold-of (map-elt turn :start)))))
+          (agent-shell-studio--fold (list turn) fold)
+          (when fold
+            (goto-char (map-elt turn :start))))))))
+
+(defun agent-shell-studio-toggle-turn-at-mouse (event)
+  "Fold or unfold the turn clicked in EVENT."
+  (interactive "e")
+  (let ((end (event-end event)))
+    (with-selected-window (posn-window end)
+      (goto-char (posn-point end))
+      (agent-shell-studio-toggle-turn))))
+
+(defun agent-shell-studio-toggle-all-turns ()
+  "Fold every turn but the latest, or unfold them if all are folded."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-studio--check-folding)
+  (let ((turns (or (butlast (agent-shell-studio--turns))
+                   (user-error "No previous turns"))))
+    (agent-shell-studio--fold
+     turns (not (seq-every-p (lambda (turn)
+                               (agent-shell-studio--fold-of (map-elt turn :start)))
+                             turns)))))
 
 ;;;; Code blocks
 
@@ -426,10 +803,13 @@ What does not fit is left out, the least important first."
 
 ;;;; Mode
 
-;; Three things used here are not part of agent-shell's public interface, so
+;; Some things used here are not part of agent-shell's public interface, so
 ;; an update of it may break them: the function that draws the header (below),
-;; `agent-shell--state' (for the usage) and
-;; `agent-shell--update-header-and-mode-line' (to redraw the header).
+;; `agent-shell--state' (for the usage),
+;; `agent-shell--update-header-and-mode-line' (to redraw the header) and, for
+;; folding, `agent-shell-chat--relabel', the overlays tagged `me-label' that it
+;; makes, and the properties `agent-shell-ui-state', `agent-shell-steer-prefix'
+;; and `shell-maker--marker'.
 ;; Everything else uses documented functions, options and faces.
 
 (defconst agent-shell-studio--header-function
@@ -518,6 +898,7 @@ What does not fit is left out, the least important first."
             #'agent-shell-studio--add-languages)
   (dolist (hook agent-shell-studio--hooks)
     (add-hook hook #'agent-shell-studio--setup))
+  (add-hook 'agent-shell-chat-mode-hook #'agent-shell-studio--setup-folding)
   (agent-shell-studio--refresh #'agent-shell-studio--setup))
 
 (defun agent-shell-studio--disable ()
@@ -533,7 +914,10 @@ What does not fit is left out, the least important first."
   (agent-shell-studio--remove-languages)
   (dolist (hook agent-shell-studio--hooks)
     (remove-hook hook #'agent-shell-studio--setup))
-  (agent-shell-studio--refresh #'agent-shell-studio--teardown))
+  (remove-hook 'agent-shell-chat-mode-hook #'agent-shell-studio--setup-folding)
+  (agent-shell-studio--refresh (lambda ()
+                                 (agent-shell-studio--teardown)
+                                 (agent-shell-studio--teardown-folding))))
 
 ;;;###autoload
 (define-minor-mode agent-shell-studio-mode

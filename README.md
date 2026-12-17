@@ -13,6 +13,7 @@ conversations in Emacs.
   the model or the mode to change it. What does not fit is left out.
 - Code blocks get syntax colors in more languages, like `bash`, and those that
   only have a tree-sitter mode, like Go or TypeScript.
+- Previous turns fold to one line, with the prompt and the number of tool calls.
 - Colors are derived from the current theme, and follow it when it changes.
 
 It only changes how things are drawn, never the conversation's text.
@@ -35,6 +36,28 @@ Requires Emacs 29.1, agent-shell, and
 `M-x agent-shell-studio-mode` turns it off and brings the previous look back.
 Tool calls, plans and code blocks already drawn keep their look.
 
+## Folding
+
+| Command | |
+| :-- | :-- |
+| `agent-shell-studio-toggle-turn` | fold the turn at point, or unfold it |
+| `agent-shell-studio-toggle-all-turns` | fold all turns but the latest, or unfold them |
+
+You can also click the name above a prompt, or press `RET` on a folded line. The
+latest turn always stays open. A search opens the turns it finds something in,
+and folds them again when it ends elsewhere.
+
+The commands have no keys of their own; to add some:
+
+```elisp
+(keymap-set agent-shell-mode-map "C-c f" #'agent-shell-studio-toggle-turn)
+(keymap-set agent-shell-mode-map "C-c F" #'agent-shell-studio-toggle-all-turns)
+```
+
+Set `agent-shell-studio-auto-fold` to fold each turn when you send the next
+prompt. Folding needs `agent-shell-chat-mode`, which is on by default. Tool calls
+drawn before the mode was turned on are not counted.
+
 ## Configuration
 
 | Option | Default | |
@@ -44,6 +67,7 @@ Tool calls, plans and code blocks already drawn keep their look.
 | `agent-shell-studio-languages` | | mode that colors each language, like `sh` for `bash` |
 | `agent-shell-studio-highlight-line` | `nil` | keep `global-hl-line-mode` in conversations |
 | `agent-shell-studio-line-spacing` | `nil` | extra space between lines; leaves gaps in table borders |
+| `agent-shell-studio-auto-fold` | `nil` | fold a turn when you send the next prompt |
 | `agent-shell-studio-tool-icons` | | icon of each kind of tool call |
 
 Set them before turning the mode on, or turn it off and on again. The faces are
@@ -57,5 +81,5 @@ While the mode is on, it sets `agent-shell-chat-label-function`,
 `make` compiles the package and runs the tests. They use real agent-shell
 sessions, with `test/fake-agent.py` in place of an agent (needs `python3`).
 
-The header relies on internal functions of agent-shell, which an update may
-rename; a test checks for the main one.
+The header and folding rely on internals of agent-shell, which an update may
+change; the tests check for them.

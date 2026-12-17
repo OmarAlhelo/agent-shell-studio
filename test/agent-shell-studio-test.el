@@ -132,6 +132,201 @@
       (should-not agent-shell-studio--cookies)
       (should (equal text (buffer-substring-no-properties (point-min) (point-max)))))))
 
+;;;; Folding
+
+(defun agent-shell-studio-test--visible ()
+  "Return the text of the current buffer that is not hidden."
+  (let ((position (point-min)) (text ""))
+    (while (< position (point-max))
+      (let ((next (next-single-char-property-change position 'invisible)))
+        (unless (invisible-p position)
+          (setq text (concat text (buffer-substring-no-properties position next))))
+        (setq position next)))
+    text))
+
+(defun agent-shell-studio-test--send (prompt status)
+  "Send PROMPT in the current session and wait until its status is STATUS."
+  (let ((turns (length (agent-shell-studio--turns))))
+    (agent-shell-insert :text prompt :submit t :shell-buffer (current-buffer))
+    (agent-shell-studio-test--wait
+     (lambda () (and (> (length (agent-shell-studio--turns)) turns)
+                     (eq (agent-shell-status) status))))
+    ;; Let what is drawn after the turn be drawn.
+    (accept-process-output nil 0.2)))
+
+(defun agent-shell-studio-test--folded ()
+  "Return the prompts of the folded turns."
+  (seq-keep (lambda (turn)
+              (and (agent-shell-studio--fold-of (map-elt turn :start))
+                   (map-elt turn :prompt)))
+            (agent-shell-studio--turns)))
+
+(defun agent-shell-studio-test--go-to (prompt)
+  "Move to the turn of PROMPT."
+  (goto-char (map-elt (seq-find (lambda (turn) (equal prompt (map-elt turn :prompt)))
+                                (agent-shell-studio--turns))
+                      :start)))
+
+(ert-deftest agent-shell-studio-folds-previous-turns ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (agent-shell-studio-test--go-to "First")
+      (should-error (agent-shell-studio-toggle-turn) :type 'user-error)
+      (agent-shell-studio-test--send "Second" 'ready)
+      (let ((text (buffer-string))
+            (visible (agent-shell-studio-test--visible))
+            (names (agent-shell-studio-test--names)))
+        (agent-shell-studio-test--go-to "First")
+        (search-forward "never reaches")
+        (agent-shell-studio-toggle-turn)
+        (should (equal (agent-shell-studio-test--folded) '("First")))
+        (should-not (invisible-p (point)))
+        (should (eq (key-binding (kbd "RET")) #'agent-shell-studio-toggle-turn))
+        (should (string-search "never reaches"
+                               (filter-buffer-substring (point-min) (point-max))))
+        (should (string-search "First  3 tool calls, 1 failed"
+                               (agent-shell-studio-test--names)))
+        (should (= 1 (cl-count-if
+                      (lambda (line) (string-search "never reaches" line))
+                      (split-string (agent-shell-studio-test--visible) "\n"))))
+        (should (equal-including-properties text (buffer-string)))
+        ;; Streaming more leaves it folded.
+        (agent-shell-studio-test--send "Third" 'ready)
+        (should (equal (agent-shell-studio-test--folded) '("First")))
+        (should (string-prefix-p (substring-no-properties text 0 -20)
+                                 (buffer-substring-no-properties
+                                  (point-min) (point-max))))
+        (agent-shell-studio-toggle-all-turns)
+        (should (equal (agent-shell-studio-test--folded) '("First" "Second")))
+        (agent-shell-studio-toggle-all-turns)
+        (should-not (agent-shell-studio-test--folded))
+        (should (string-prefix-p (substring visible 0 -20)
+                                 (agent-shell-studio-test--visible)))
+        (should (string-prefix-p (substring names 0 10)
+                                 (agent-shell-studio-test--names)))))))
+
+(ert-deftest agent-shell-studio-turning-off-unfolds ()
+  (agent-shell-studio-test--with-session "First" 'ready
+    (agent-shell-studio-test--with-mode
+      (agent-shell-studio-test--send "Second" 'ready)
+      (agent-shell-studio-toggle-all-turns)
+      (should (agent-shell-studio-test--folded)))
+    (should-not agent-shell-studio--folds)
+    (should (= 2 (cl-count-if
+                  (lambda (line) (string-search "never reaches" line))
+                  (split-string (agent-shell-studio-test--visible) "\n"))))
+    (should-not (seq-some (lambda (overlay)
+                            (overlay-get overlay 'agent-shell-studio-head))
+                          (overlays-in (point-min) (point-max))))))
+
+(ert-deftest agent-shell-studio-folds-automatically ()
+  (let ((agent-shell-studio-auto-fold t))
+    (agent-shell-studio-test--with-mode
+      (agent-shell-studio-test--with-session "First" 'ready
+        (agent-shell-studio-test--send "Second" 'ready)
+        (should (equal (agent-shell-studio-test--folded) '("First")))
+        ;; One you unfold stays so.
+        (agent-shell-studio-test--go-to "First")
+        (agent-shell-studio-toggle-turn)
+        (agent-shell-studio-test--send "Third" 'ready)
+        (should (equal (agent-shell-studio-test--folded) '("Second")))))))
+
+(ert-deftest agent-shell-studio-added-prompt-is-the-same-turn ()
+  (let ((agent-shell-studio-auto-fold t))
+    (agent-shell-studio-test--with-mode
+      (agent-shell-studio-test--with-session "First" 'ready
+        (agent-shell-studio-test--send "please wait" 'busy)
+        (agent-shell-prompt-steer "Also this")
+        (agent-shell-studio-test--wait
+         (lambda () (eq (agent-shell-status) 'ready)))
+        (accept-process-output nil 0.2)
+        (should (string-search "added while working"
+                               (agent-shell-studio-test--names)))
+        (should (equal (agent-shell-studio-test--folded) '("First")))
+        (agent-shell-studio-test--send "Third" 'ready)
+        (should (equal (agent-shell-studio-test--folded) '("First" "please wait")))
+        (should (string-search "please wait  5 tool calls, 1 failed"
+                               (agent-shell-studio-test--names)))
+        (should-not (string-search "Also this" (agent-shell-studio-test--visible)))))))
+
+(ert-deftest agent-shell-studio-folds-restored-turns ()
+  (let ((agent-shell-studio-auto-fold t)
+        (agent-shell-session-restore-verbosity 'full))
+    (agent-shell-studio-test--with-mode
+      (let* ((directory (file-name-as-directory (make-temp-file "studio" t)))
+             (default-directory directory)
+             (agent-shell-mock-agent-acp-command
+              (list "python3" agent-shell-studio-test--agent))
+             (shell (agent-shell-start
+                     :config (agent-shell-mock-agent-make-agent-config)
+                     :session-id "fake-1")))
+        (unwind-protect
+            (with-current-buffer shell
+              (agent-shell-studio-test--wait #'agent-shell-studio-test--folded)
+              (should (equal (agent-shell-studio-test--folded) '("Old one" "Old two")))
+              (should (string-search "Old one  3 tool calls, 1 failed"
+                                     (agent-shell-studio-test--names)))
+              (agent-shell-studio-test--send "New" 'ready)
+              (should (equal (agent-shell-studio-test--folded)
+                             '("Old one" "Old two" "Old three"))))
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer shell))
+          (delete-directory directory t))))))
+
+(ert-deftest agent-shell-studio-search-opens-folds ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (agent-shell-studio-test--send "Second" 'ready)
+      (agent-shell-studio-test--send "Third" 'ready)
+      (save-window-excursion
+        (switch-to-buffer (current-buffer))
+        (agent-shell-studio-toggle-all-turns)
+        (goto-char (point-min))
+        (let ((search-invisible 'open))
+          (isearch-mode t)
+          (isearch-yank-string "never reaches")
+          (should isearch-success)
+          (should (equal (agent-shell-studio-test--folded) '("Second")))
+          (isearch-repeat-forward)
+          (should-not (agent-shell-studio-test--folded))
+          ;; Only the turn the search ends in stays open.
+          (isearch-exit)
+          (should (equal (agent-shell-studio-test--folded) '("First")))
+          (should-not (invisible-p (point))))
+        (agent-shell-studio-toggle-all-turns)
+        (goto-char (point-min))
+        (let ((search-invisible nil))
+          (isearch-mode t)
+          (isearch-yank-string "never reaches")
+          (isearch-exit)
+          (should (equal (agent-shell-studio-test--folded) '("First" "Second"))))))))
+
+(ert-deftest agent-shell-studio-moving-skips-folded-text ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (agent-shell-studio-test--send "Second" 'ready)
+      (agent-shell-studio-test--send "Third" 'ready)
+      (agent-shell-studio-toggle-all-turns)
+      (let ((lines (mapcar (lambda (turn) (map-elt turn :start))
+                           (agent-shell-studio--turns))))
+        (dolist (move '(agent-shell-next-item agent-shell-previous-item))
+          (goto-char (if (eq move 'agent-shell-next-item) (point-min) (caddr lines)))
+          (let ((last nil) (stops nil))
+            (while (not (eql (point) last))
+              (setq last (point))
+              (funcall move)
+              (agent-shell-studio--skip-fold)
+              (push (point) stops))
+            (ert-info ((format "%s stopped at %S" move stops))
+              (should (memq (car lines) stops))
+              (should (memq (cadr lines) stops))
+              (should-not (seq-some (lambda (stop)
+                                      (seq-some (lambda (fold)
+                                                  (< (overlay-start fold) stop
+                                                     (overlay-end fold)))
+                                                agent-shell-studio--folds))
+                                    stops)))))))))
+
 ;;;; Code blocks
 
 (defun agent-shell-studio-test--colored-p (markdown string)
