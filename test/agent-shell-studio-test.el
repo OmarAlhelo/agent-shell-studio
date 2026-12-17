@@ -98,9 +98,19 @@
   (agent-shell-studio-test--with-mode
     (agent-shell-studio-test--with-session "Why?" 'ready
       (let ((names (agent-shell-studio-test--names)))
-        (should (string-search "You" names))
+        ;; The names are there for what copies them, drawn as icons.
+        (should (string-search "Me" names))
         (should (string-search "Mock" names))
-        (should-not (string-search " Me " names)))
+        (should-not (string-search " Me " names))
+        (let ((icon (cadr (get-text-property (string-search "Mock" names)
+                                             'display names))))
+          (should (equal (substring-no-properties icon)
+                         (substring-no-properties (nerd-icons-codicon "nf-cod-sparkle"))))
+          ;; A click in the margin is looked up in the icon.
+          (should (eq (lookup-key (get-text-property 0 'keymap icon)
+                                  [left-margin mouse-1])
+                      'agent-shell-studio-toggle-response-at-mouse))))
+      (should (= left-margin-width agent-shell-studio--margin))
       (should (string-search "Command failed" (buffer-string)))
       (should (string-match-p "Big 100%%.*29%% context.*Ready"
                               (agent-shell-studio-test--header 120))))))
@@ -124,12 +134,15 @@
     (should (string-search " Me " (agent-shell-studio-test--names)))
     (let ((text (buffer-substring-no-properties (point-min) (point-max))))
       (agent-shell-studio-test--with-mode
-        (should (string-search "You" (agent-shell-studio-test--names)))
+        (should-not (string-search " Me " (agent-shell-studio-test--names)))
+        (should agent-shell-studio--boxes)
         (should agent-shell-studio--cookies)
         (should (equal text (buffer-substring-no-properties (point-min) (point-max)))))
       (should (string-search " Me " (agent-shell-studio-test--names)))
       (should-not buffer-display-table)
       (should-not agent-shell-studio--cookies)
+      (should-not agent-shell-studio--boxes)
+      (should (= left-margin-width 0))
       (should (equal text (buffer-substring-no-properties (point-min) (point-max)))))))
 
 ;;;; Folding
@@ -146,45 +159,46 @@
 
 (defun agent-shell-studio-test--send (prompt status)
   "Send PROMPT in the current session and wait until its status is STATUS."
-  (let ((turns (length (agent-shell-studio--turns))))
+  (let ((count (length (agent-shell-studio--responses))))
     (agent-shell-insert :text prompt :submit t :shell-buffer (current-buffer))
     (agent-shell-studio-test--wait
-     (lambda () (and (> (length (agent-shell-studio--turns)) turns)
+     (lambda () (and (> (length (agent-shell-studio--responses)) count)
                      (eq (agent-shell-status) status))))
     ;; Let what is drawn after the turn be drawn.
     (accept-process-output nil 0.2)))
 
 (defun agent-shell-studio-test--folded ()
-  "Return the prompts of the folded turns."
-  (seq-keep (lambda (turn)
-              (and (agent-shell-studio--fold-of (map-elt turn :start))
-                   (map-elt turn :prompt)))
-            (agent-shell-studio--turns)))
+  "Return the prompts of the folded responses."
+  (seq-keep (lambda (response)
+              (and (agent-shell-studio--fold-of (map-elt response :start))
+                   (map-elt response :prompt)))
+            (agent-shell-studio--responses)))
 
 (defun agent-shell-studio-test--go-to (prompt)
-  "Move to the turn of PROMPT."
-  (goto-char (map-elt (seq-find (lambda (turn) (equal prompt (map-elt turn :prompt)))
-                                (agent-shell-studio--turns))
+  "Move to PROMPT."
+  (goto-char (map-elt (seq-find (lambda (response) (equal prompt (map-elt response :prompt)))
+                                (agent-shell-studio--responses))
                       :start)))
 
-(ert-deftest agent-shell-studio-folds-previous-turns ()
+(ert-deftest agent-shell-studio-folds-previous-responses ()
   (agent-shell-studio-test--with-mode
     (agent-shell-studio-test--with-session "First" 'ready
       (agent-shell-studio-test--go-to "First")
-      (should-error (agent-shell-studio-toggle-turn) :type 'user-error)
+      (should-error (agent-shell-studio-toggle-response) :type 'user-error)
       (agent-shell-studio-test--send "Second" 'ready)
       (let ((text (buffer-string))
             (visible (agent-shell-studio-test--visible))
             (names (agent-shell-studio-test--names)))
         (agent-shell-studio-test--go-to "First")
         (search-forward "never reaches")
-        (agent-shell-studio-toggle-turn)
+        (agent-shell-studio-toggle-response)
         (should (equal (agent-shell-studio-test--folded) '("First")))
+        (should (string-search "First" (agent-shell-studio-test--visible)))
         (should-not (invisible-p (point)))
-        (should (eq (key-binding (kbd "RET")) #'agent-shell-studio-toggle-turn))
+        (should (eq (key-binding (kbd "RET")) #'agent-shell-studio-toggle-response))
         (should (string-search "never reaches"
                                (filter-buffer-substring (point-min) (point-max))))
-        (should (string-search "First  3 tool calls, 1 failed"
+        (should (string-match-p "The cookie is saved.*  3 tool calls, 1 failed"
                                (agent-shell-studio-test--names)))
         (should (= 1 (cl-count-if
                       (lambda (line) (string-search "never reaches" line))
@@ -196,20 +210,21 @@
         (should (string-prefix-p (substring-no-properties text 0 -20)
                                  (buffer-substring-no-properties
                                   (point-min) (point-max))))
-        (agent-shell-studio-toggle-all-turns)
+        (agent-shell-studio-toggle-all-responses)
         (should (equal (agent-shell-studio-test--folded) '("First" "Second")))
-        (agent-shell-studio-toggle-all-turns)
+        (agent-shell-studio-toggle-all-responses)
         (should-not (agent-shell-studio-test--folded))
         (should (string-prefix-p (substring visible 0 -20)
                                  (agent-shell-studio-test--visible)))
-        (should (string-prefix-p (substring names 0 10)
+        ;; Without the prompt to type at, which has moved.
+        (should (string-prefix-p (substring names 0 -12)
                                  (agent-shell-studio-test--names)))))))
 
 (ert-deftest agent-shell-studio-turning-off-unfolds ()
   (agent-shell-studio-test--with-session "First" 'ready
     (agent-shell-studio-test--with-mode
       (agent-shell-studio-test--send "Second" 'ready)
-      (agent-shell-studio-toggle-all-turns)
+      (agent-shell-studio-toggle-all-responses)
       (should (agent-shell-studio-test--folded)))
     (should-not agent-shell-studio--folds)
     (should (= 2 (cl-count-if
@@ -227,11 +242,11 @@
         (should (equal (agent-shell-studio-test--folded) '("First")))
         ;; One you unfold stays so.
         (agent-shell-studio-test--go-to "First")
-        (agent-shell-studio-toggle-turn)
+        (agent-shell-studio-toggle-response)
         (agent-shell-studio-test--send "Third" 'ready)
         (should (equal (agent-shell-studio-test--folded) '("Second")))))))
 
-(ert-deftest agent-shell-studio-added-prompt-is-the-same-turn ()
+(ert-deftest agent-shell-studio-added-prompt-is-in-the-latest-turn ()
   (let ((agent-shell-studio-auto-fold t))
     (agent-shell-studio-test--with-mode
       (agent-shell-studio-test--with-session "First" 'ready
@@ -244,12 +259,15 @@
                                (agent-shell-studio-test--names)))
         (should (equal (agent-shell-studio-test--folded) '("First")))
         (agent-shell-studio-test--send "Third" 'ready)
-        (should (equal (agent-shell-studio-test--folded) '("First" "please wait")))
-        (should (string-search "please wait  5 tool calls, 1 failed"
-                               (agent-shell-studio-test--names)))
-        (should-not (string-search "Also this" (agent-shell-studio-test--visible)))))))
+        (should (equal (agent-shell-studio-test--folded)
+                       '("First" "please wait" "[steer] Also this")))
+        (should (string-match-p "No message  4 tool calls, 1 failed"
+                                (agent-shell-studio-test--names)))
+        (should (string-match-p "Done\\.  1 tool call$"
+                                (agent-shell-studio-test--names)))
+        (should (string-search "Also this" (agent-shell-studio-test--visible)))))))
 
-(ert-deftest agent-shell-studio-folds-restored-turns ()
+(ert-deftest agent-shell-studio-folds-restored-responses ()
   (let ((agent-shell-studio-auto-fold t)
         (agent-shell-session-restore-verbosity 'full))
     (agent-shell-studio-test--with-mode
@@ -264,7 +282,7 @@
             (with-current-buffer shell
               (agent-shell-studio-test--wait #'agent-shell-studio-test--folded)
               (should (equal (agent-shell-studio-test--folded) '("Old one" "Old two")))
-              (should (string-search "Old one  3 tool calls, 1 failed"
+              (should (string-match-p "The cookie is saved.*  3 tool calls, 1 failed"
                                      (agent-shell-studio-test--names)))
               (agent-shell-studio-test--send "New" 'ready)
               (should (equal (agent-shell-studio-test--folded)
@@ -280,7 +298,7 @@
       (agent-shell-studio-test--send "Third" 'ready)
       (save-window-excursion
         (switch-to-buffer (current-buffer))
-        (agent-shell-studio-toggle-all-turns)
+        (agent-shell-studio-toggle-all-responses)
         (goto-char (point-min))
         (let ((search-invisible 'open))
           (isearch-mode t)
@@ -293,7 +311,7 @@
           (isearch-exit)
           (should (equal (agent-shell-studio-test--folded) '("First")))
           (should-not (invisible-p (point))))
-        (agent-shell-studio-toggle-all-turns)
+        (agent-shell-studio-toggle-all-responses)
         (goto-char (point-min))
         (let ((search-invisible nil))
           (isearch-mode t)
@@ -306,26 +324,35 @@
     (agent-shell-studio-test--with-session "First" 'ready
       (agent-shell-studio-test--send "Second" 'ready)
       (agent-shell-studio-test--send "Third" 'ready)
-      (agent-shell-studio-toggle-all-turns)
-      (let ((lines (mapcar (lambda (turn) (map-elt turn :start))
-                           (agent-shell-studio--turns))))
-        (dolist (move '(agent-shell-next-item agent-shell-previous-item))
-          (goto-char (if (eq move 'agent-shell-next-item) (point-min) (caddr lines)))
-          (let ((last nil) (stops nil))
-            (while (not (eql (point) last))
-              (setq last (point))
-              (funcall move)
-              (agent-shell-studio--skip-fold)
-              (push (point) stops))
-            (ert-info ((format "%s stopped at %S" move stops))
-              (should (memq (car lines) stops))
-              (should (memq (cadr lines) stops))
-              (should-not (seq-some (lambda (stop)
-                                      (seq-some (lambda (fold)
-                                                  (< (overlay-start fold) stop
-                                                     (overlay-end fold)))
-                                                agent-shell-studio--folds))
-                                    stops)))))))))
+      (agent-shell-studio-toggle-all-responses)
+      (dolist (move '(agent-shell-next-item agent-shell-previous-item))
+        (goto-char (if (eq move 'agent-shell-next-item) (point-min) (point-max)))
+        (let ((inputs (mapcar (lambda (response) (map-elt response :input-start))
+                              (agent-shell-studio--responses)))
+              last stops)
+          (while (not (eql (point) last))
+            (setq last (point))
+            (funcall move)
+            (agent-shell-studio--skip-fold)
+            (push (point) stops))
+          (ert-info ((format "%s stopped at %S, prompts at %S" move stops inputs))
+            (should-not (seq-difference inputs stops))
+            (should-not (seq-some (lambda (stop)
+                                    (seq-some (lambda (fold)
+                                                (< (overlay-start fold) stop
+                                                   (overlay-end fold)))
+                                              agent-shell-studio--folds))
+                                  stops))))))))
+
+(ert-deftest agent-shell-studio-boxes-only-the-prompts ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (agent-shell-studio-test--send "Second\nand more" 'ready)
+      (should (equal (mapcar (lambda (box)
+                               (buffer-substring-no-properties
+                                (overlay-start box) (overlay-end box)))
+                             agent-shell-studio--boxes)
+                     '("First\n" "Second\nand more\n"))))))
 
 ;;;; Code blocks
 
