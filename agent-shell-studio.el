@@ -25,7 +25,7 @@
 
 ;; agent-shell-studio changes how agent-shell conversations look:
 ;;
-;; - a thin line starts each turn, and prompts are in a box
+;; - a thin line with a number starts each turn, and prompts are in a box
 ;; - markdown in prompts has the faces it has in replies
 ;; - errors of the agent are in a box like that, in the color of errors
 ;; - icons beside the text replace the names
@@ -251,7 +251,11 @@ What follows is then in line with the text around it."
 
 (defconst agent-shell-studio--margin 3
   "Width of the left margin, where the icons are.
-That is a column for the icon, and an empty one on each side.")
+That is a column for the icon, and an empty one on each side.  The box
+around a prompt starts under the icon.")
+
+(defconst agent-shell-studio--prompt-spacing 0.5
+  "Space between the line with your icon and the prompt, in lines.")
 
 (defvar-local agent-shell-studio--boxes nil
   "Overlays drawing the boxes around prompts.")
@@ -259,6 +263,29 @@ That is a column for the icon, and an empty one on each side.")
 (defvar-keymap agent-shell-studio--fold-mouse-map
   "<mouse-1>" #'agent-shell-studio-toggle-response-at-mouse
   "<left-margin> <mouse-1>" #'agent-shell-studio-toggle-response-at-mouse)
+
+(defvar-local agent-shell-studio--numbers nil
+  "The numbers of the prompts, as (TICK . STARTS).
+STARTS is where they start, and TICK the state of the buffer that is for.")
+
+(defun agent-shell-studio--number (start)
+  "Return the number of the prompt at START, or of the next one if nil.
+Those added to a running turn are not counted."
+  (let ((tick (buffer-chars-modified-tick)))
+    ;; Asked for each prompt whenever they are all drawn again.
+    (unless (eql tick (car agent-shell-studio--numbers))
+      (setq agent-shell-studio--numbers
+            (cons tick
+                  (seq-keep (lambda (response)
+                              (unless (get-text-property
+                                       (map-elt response :input-start)
+                                       'agent-shell-steer-prefix)
+                                (map-elt response :start)))
+                            (agent-shell-studio--responses)))))
+    (let ((starts (cdr agent-shell-studio--numbers)))
+      (if start
+          (seq-count (lambda (other) (<= other start)) starts)
+        (1+ (length starts))))))
 
 (defun agent-shell-studio--label (label)
   "Draw LABEL as an icon, for `agent-shell-chat-label-function'.
@@ -281,83 +308,189 @@ The icon of a folded response is followed by a line about it."
              ;; The name is still there for what reads or copies it.
              (text (propertize (map-elt label :text)
                                'display `((margin left-margin)
-                                          ,(funcall button (concat " " icon)))
+                                          ,(funcall button (concat (agent-shell-studio--margin-space)
+                                                                   icon)))
                                'agent-shell-studio-role
                                (cond ((not start) 'live)
                                      ((map-elt label :steered) 'steered)
                                      (t role)))))
         (concat text
-                (when (map-elt label :steered)
-                  (concat (agent-shell-studio--box-indent)
-                          (propertize "added while working"
-                                      'face '(agent-shell-studio-muted
-                                              agent-shell-studio-prompt))
-                          (propertize " " 'face 'agent-shell-studio-prompt
-                                      'display '(space :align-to right))
-                          "\n"))
+                (cond ((map-elt label :steered)
+                       (propertize "added while working"
+                                   'face 'agent-shell-studio-muted))
+                      ((eq role 'user)
+                       (propertize (format "#%d " (agent-shell-studio--number start))
+                                   'face 'agent-shell-studio-muted)))
                 (when fold
                   (funcall button (overlay-get fold 'agent-shell-studio-line))))))))
 
 (defun agent-shell-studio--turn-line ()
   "Return the line between two turns."
-  (concat (propertize " " 'display '(space :align-to right)
+  ;; A pixel short of the edge: Emacs ignores the spacing of a full line.
+  (concat (propertize " " 'display '(space :align-to (- right (1)))
                       'face '(:inherit agent-shell-studio-faint :strike-through t))
           "\n"))
 
-(defun agent-shell-studio--bar (&optional error)
-  "Return a piece of the bar at the left of a prompt, or of an ERROR.
+(defun agent-shell-studio--margin-space ()
+  "Return the space in the margin before an icon."
+  (if (display-graphic-p)
+      (propertize "  " 'face '(:inherit default :height 0.4))
+    " "))
+
+(defun agent-shell-studio--prompt-bar ()
+  "Return a piece of the bar at the left of a prompt.
+In a small font, a space is narrow."
+  (propertize " " 'face `(:inherit agent-shell-studio-prompt-bar
+                                   ,@(when (display-graphic-p) '(:height 0.4)))))
+
+(defvar agent-shell-studio--bar-spaces nil
+  "Alist of fonts and the space before the bar of a prompt with each.")
+
+(defun agent-shell-studio--bar-space ()
+  "Return the space in the margin that centers the bar under your icon.
+It is made of spaces in small fonts, which fit in a thin line too."
+  (let ((font (frame-parameter nil 'font)))
+    (cond
+     ((not (display-graphic-p)) " ")
+     ((cdr (assoc font agent-shell-studio--bar-spaces)))
+     (t
+      (let* ((icon (agent-shell-studio--icon "nf-cod-account"
+                                             'agent-shell-studio-user))
+             (left (+ (string-pixel-width (agent-shell-studio--margin-space))
+                      (round (- (string-pixel-width icon)
+                                (string-pixel-width (agent-shell-studio--prompt-bar)))
+                             2)))
+             (space ""))
+        (dolist (height '(0.4 0.3 0.2 0.1))
+          (let* ((piece (propertize " " 'face `(:inherit default :height ,height)))
+                 (width (string-pixel-width piece)))
+            (while (and (> width 0) (<= width left))
+              (setq space (concat space piece)
+                    left (- left width)))))
+        (push (cons font space) agent-shell-studio--bar-spaces)
+        space)))))
+
+(defun agent-shell-studio--margin-start (&optional thin)
+  "Return the start of a line of the box around a prompt.
+It is all in the margin: some space, the bar, and the space up to the text.
+With THIN, it does not make the line higher than a thin one."
+  ;; The margin only shows characters, so these are spaces.  Small ones are
+  ;; narrow too, and those that do not fit in the margin are cut off.
+  (let ((part (lambda (text)
+                (propertize " " 'display `((margin left-margin) ,text))))
+        (small (when (display-graphic-p) '(:height 0.4))))
+    (concat (funcall part (agent-shell-studio--bar-space))
+            (funcall part (agent-shell-studio--prompt-bar))
+            (funcall part (propertize
+                           (make-string (cond ((not small) 1) (thin 6) (t 2)) ?\s)
+                           'face `(:inherit agent-shell-studio-prompt
+                                            ,@(when thin small)))))))
+
+(defun agent-shell-studio--prompt-edge ()
+  "Return a thin line in the color of the box around a prompt."
+  (concat (agent-shell-studio--margin-start t)
+          ;; The space makes it differ from a blank line: chat mode only draws
+          ;; a line again when its text changes.
+          (propertize " \n" 'face '(:inherit agent-shell-studio-prompt :height 0.4))))
+
+(defun agent-shell-studio--error-bar ()
+  "Return a piece of the bar at the left of an error.
 It is a space in a small font, which makes it narrow; its background still
 fills the height of the line."
-  (propertize " " 'face `(:inherit ,(if error 'agent-shell-studio-error-bar
-                                      'agent-shell-studio-prompt-bar)
-                                   :height 0.4)))
+  (propertize " " 'face '(:inherit agent-shell-studio-error-bar :height 0.4)))
 
-(defun agent-shell-studio--box-indent (&optional error)
-  "Return the bar, and the space between it and the text of a prompt.
-With ERROR, return those of an error."
-  (let ((bar (agent-shell-studio--bar error)))
+(defun agent-shell-studio--error-start ()
+  "Return the bar, and the space between it and the text of an error."
+  (let ((bar (agent-shell-studio--error-bar)))
     (concat bar
             ;; Not `:align-to', which does nothing on wrapped lines.
-            (propertize " " 'face (if error 'agent-shell-studio-error
-                                    'agent-shell-studio-prompt)
+            (propertize " " 'face 'agent-shell-studio-error
                         'display `(space :width ,(agent-shell-studio--gap bar))))))
 
-(defun agent-shell-studio--box-edge (&optional error)
-  "Return a thin line in the color of the box around a prompt, or an ERROR."
-  ;; The bar also makes it differ from the blank line above the prompt being
-  ;; written: chat mode only draws a line again when its text changes.
-  (concat (agent-shell-studio--bar error)
-          (propertize "\n" 'face `(:inherit ,(if error 'agent-shell-studio-error
-                                               'agent-shell-studio-prompt)
-                                            :height 0.4))))
+(defun agent-shell-studio--error-edge ()
+  "Return a thin line in the color of the box around an error."
+  (concat (agent-shell-studio--error-bar)
+          (propertize "\n" 'face '(:inherit agent-shell-studio-error :height 0.4))))
 
 (defun agent-shell-studio--rows (split text)
   "Return the rows that draw TEXT, a label with blank lines around it.
-Around advice of SPLIT, `agent-shell-chat--label-rows'.  What follows a
-label of this package is put on its line, instead of below it."
+Around advice of SPLIT, `agent-shell-chat--label-rows'.  What follows the
+label of a response is put on its line, instead of below it.  A prompt is
+below the line with its label."
   (let ((start (text-property-not-all 0 (length text)
                                       'agent-shell-studio-role nil text)))
     (if (not start)
         (funcall split text)
-      (let* ((role (get-text-property start 'agent-shell-studio-role text))
-             (user (memq role '(user steered)))
-             (label (string-remove-suffix "\n\n" (substring text start))))
+      (let ((role (get-text-property start 'agent-shell-studio-role text))
+            (label (string-remove-suffix "\n\n" (substring text start))))
         (append (funcall split (substring text 0 start))
-                ;; A prompt added to a running turn does not start another one.
-                (when (memq role '(user live))
-                  (list (agent-shell-studio--turn-line)))
+                (pcase role
+                  ('agent (funcall split label))
+                  ;; A prompt added to a running turn does not start another one.
+                  ('steered (list (concat label "\n")))
+                  (_ (list (concat label (agent-shell-studio--turn-line)))))
                 ;; Not for the prompt being written, which has no box.
-                (when user
-                  (list (agent-shell-studio--box-edge)))
-                (funcall split
-                         (if user
-                             (concat label (agent-shell-studio--box-indent))
-                           label)))))))
+                (when (memq role '(user steered))
+                  (list (agent-shell-studio--prompt-edge))))))))
+
+(defun agent-shell-studio--overlay-args (args)
+  "Change how chat mode draws the start of prompts and responses.
+ARGS are those of `agent-shell-chat--ensure-overlay', which this is
+`:filter-args' advice of."
+  (pcase (plist-get args :tag)
+    ('agent (agent-shell-studio--response-label args))
+    ;; The first line of a prompt that was sent starts in this overlay.
+    ((and 'me (guard (equal (map-elt (plist-get args :props) 'line-prefix)
+                            agent-shell-chat--body-indent)))
+     (plist-put (copy-sequence args) :props
+                (cons (cons 'line-prefix (agent-shell-studio--margin-start))
+                      (map-delete (copy-alist (plist-get args :props))
+                                  'line-prefix))))
+    ;; Chat mode ends a row with something in the margin in a plain newline,
+    ;; which has the face of what the row covers.  As it only draws what has
+    ;; another text again, each kind of row ends in another text here.
+    ('me-label
+     (let* ((props (plist-get args :props))
+            (before (or (map-elt props 'before-string) ""))
+            (start (agent-shell-studio--margin-start t))
+            (new (cond
+                  ((not (equal (map-elt props 'display) "\n")) nil)
+                  ((string-empty-p before)
+                   `((display . ,(propertize "\n" 'face 'default))))
+                  ((string-prefix-p "    " before)
+                   `((before-string . ,start)
+                     (display . ,(substring (agent-shell-studio--prompt-edge)
+                                            (length start)))))
+                  (t
+                   `((before-string
+                      . ,(concat before
+                                 (propertize "\n" 'face 'default 'line-spacing
+                                             agent-shell-studio--prompt-spacing)))
+                     (display . ""))))))
+       (if (not new)
+           args
+         (plist-put (copy-sequence args) :props
+                    (append new (seq-remove (lambda (prop) (assq (car prop) new))
+                                            props))))))
+    (_ args)))
+
+(defun agent-shell-studio--draft-indent (indent)
+  "Return INDENT, of the lines of the prompt being written, without its start.
+For `agent-shell-chat--draft-indent'.  Prompts are not indented as
+responses are."
+  (string-remove-prefix agent-shell-chat--body-indent indent))
+
+(defun agent-shell-studio--live-marker (marker)
+  "Return MARKER, drawn before the prompt being written, without its indent.
+For `agent-shell-chat--live-marker'.  While the agent works there is a
+spinner in place of the indent, which then replaces what follows it."
+  (if (string-prefix-p agent-shell-chat--body-indent marker)
+      (substring marker (length agent-shell-chat--body-indent))
+    (string-remove-suffix agent-shell-chat--prompt marker)))
 
 (defun agent-shell-studio--response-label (args)
   "Put what follows the label of a response on its line.
-ARGS are those of `agent-shell-chat--ensure-overlay', which this is
-`:filter-args' advice of.
+ARGS are those of `agent-shell-chat--ensure-overlay' for it.
 
 With too few characters to cover for a row each, as after a prompt added
 while the agent works or in a restored session, chat mode draws the label
@@ -366,9 +499,8 @@ the response needs its bar on that line, and the edge of its box above."
   (let* ((props (plist-get args :props))
          (text (or (map-elt props 'before-string) ""))
          (end (plist-get args :end))
-         (icon (and (eq (plist-get args :tag) 'agent)
-                    (text-property-any 0 (length text)
-                                       'agent-shell-studio-role 'agent text)))
+         (icon (text-property-any 0 (length text)
+                                  'agent-shell-studio-role 'agent text))
          (whole (and icon (string-suffix-p "\n\n" text)))
          (label (if whole (string-remove-suffix "\n\n" text) text))
          ;; The line of a folded response is complete.
@@ -378,14 +510,14 @@ the response needs its bar on that line, and the edge of its box above."
                      (not folded)
                      (agent-shell-studio--error-follows-p end)))
          (indent (if error
-                     (agent-shell-studio--box-indent t)
+                     (agent-shell-studio--error-start)
                    (get-text-property end 'line-prefix))))
     (if (not (or whole error))
         args
       (plist-put (copy-sequence args) :props
                  (cons (cons 'before-string
                              (concat (substring label 0 icon)
-                                     (when error (agent-shell-studio--box-edge t))
+                                     (when error (agent-shell-studio--error-edge))
                                      (substring label icon)
                                      (when (and (stringp indent) (not folded))
                                        indent)))
@@ -488,7 +620,7 @@ All that was typed stays visible."
                     (skip-chars-forward " \t")
                     (if (eq (char-after) ?\n) (1+ (point)) (point))))
              (box (or (pop old) (make-overlay start end nil t)))
-             (indent (agent-shell-studio--box-indent)))
+             (indent (agent-shell-studio--margin-start)))
         (move-overlay box start end)
         (pcase-dolist (`(,property . ,value)
                        `((face . agent-shell-studio-prompt)
@@ -497,7 +629,7 @@ All that was typed stays visible."
                          (priority . 50)
                          (evaporate . t)
                          (after-string . ,(when (eq (char-before end) ?\n)
-                                            (agent-shell-studio--box-edge)))))
+                                            (agent-shell-studio--prompt-edge)))))
           (unless (equal-including-properties (overlay-get box property) value)
             (overlay-put box property value)))
         ;; Not for the hidden "[steer] " before a prompt that was added.
@@ -587,7 +719,7 @@ MESSAGE is the message of the agent just above it that says the same, if
 any; the box is then around both, and has the text once."
   (let* ((start (map-elt (or message error) :start))
          (end (map-elt error :end))
-         (indent (agent-shell-studio--box-indent t))
+         (indent (agent-shell-studio--error-start))
          (draw (lambda (start end &rest properties)
                  (let ((overlay (make-overlay start end nil t)))
                    (while properties
@@ -597,7 +729,7 @@ any; the box is then around both, and has the text once."
          (line-end (save-excursion (goto-char end)
                                    (skip-chars-forward " \t")
                                    (point)))
-         (edge (agent-shell-studio--box-edge t)))
+         (edge (agent-shell-studio--error-edge)))
     (when-let* ((button (map-elt error :button)))
       (unless message
         (funcall draw start (map-elt error :text-start) 'display "" 'priority 60))
@@ -678,10 +810,17 @@ nothing more."
       (agent-shell-studio--place-folds))))
 
 (defun agent-shell-studio--set-margin (width)
-  "Make the left margin of the current buffer WIDTH columns wide."
+  "Make the left margin of the current buffer WIDTH columns wide.
+With the default width, also put the fringes back where they were."
   (setq left-margin-width width)
+  ;; Between the margin and the text, a fringe would split the boxes.
+  (if (eql width (default-value 'left-margin-width))
+      (kill-local-variable 'fringes-outside-margins)
+    (setq fringes-outside-margins t))
   (dolist (window (get-buffer-window-list nil nil t))
-    (set-window-margins window width (cdr (window-margins window)))))
+    (set-window-margins window width (cdr (window-margins window)))
+    (pcase-let ((`(,left ,right . ,_) (window-fringes window)))
+      (set-window-fringes window left right fringes-outside-margins))))
 
 ;;;; Tool calls
 
@@ -1300,7 +1439,9 @@ What does not fit is left out, the least important first."
 ;; `agent-shell--state' (for the usage),
 ;; `agent-shell--update-header-and-mode-line' (to redraw the header) and, for
 ;; prompts and responses, `agent-shell-chat--relabel',
-;; `agent-shell-chat--label-rows', `agent-shell-chat--ensure-overlay', the
+;; `agent-shell-chat--label-rows', `agent-shell-chat--ensure-overlay',
+;; `agent-shell-chat--draft-indent', `agent-shell-chat--live-marker',
+;; `agent-shell-chat--body-indent', `agent-shell-chat--prompt', the
 ;; overlays they make, and the properties `agent-shell-ui-state',
 ;; `agent-shell-steer-prefix' and `shell-maker--marker'.  An error is known by
 ;; the name of its block and the text agent-shell puts around it; if that
@@ -1392,7 +1533,11 @@ What does not fit is left out, the least important first."
   (advice-add 'agent-shell-chat--label-rows
               :around #'agent-shell-studio--rows)
   (advice-add 'agent-shell-chat--ensure-overlay
-              :filter-args #'agent-shell-studio--response-label)
+              :filter-args #'agent-shell-studio--overlay-args)
+  (advice-add 'agent-shell-chat--draft-indent
+              :filter-return #'agent-shell-studio--draft-indent)
+  (advice-add 'agent-shell-chat--live-marker
+              :filter-return #'agent-shell-studio--live-marker)
   (advice-add 'agent-shell-chat--relabel :after #'agent-shell-studio--draw)
   (add-hook 'agent-shell-markdown-render-functions
             #'agent-shell-studio--add-languages)
@@ -1410,7 +1555,9 @@ What does not fit is left out, the least important first."
   (advice-remove agent-shell-studio--header-function
                  #'agent-shell-studio--render-header)
   (advice-remove 'agent-shell-chat--label-rows #'agent-shell-studio--rows)
-  (advice-remove 'agent-shell-chat--ensure-overlay #'agent-shell-studio--response-label)
+  (advice-remove 'agent-shell-chat--ensure-overlay #'agent-shell-studio--overlay-args)
+  (advice-remove 'agent-shell-chat--draft-indent #'agent-shell-studio--draft-indent)
+  (advice-remove 'agent-shell-chat--live-marker #'agent-shell-studio--live-marker)
   (advice-remove 'agent-shell-chat--relabel #'agent-shell-studio--draw)
   (remove-hook 'agent-shell-markdown-render-functions
                #'agent-shell-studio--add-languages)

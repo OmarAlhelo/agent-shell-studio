@@ -5,8 +5,9 @@ conversations in Emacs.
 
 ![A conversation with agent-shell-studio and the catppuccin theme](images/screenshot.png)
 
-- A thin line starts each turn, and your prompts are in a tinted box with a bar at
-  its left, easy to spot when you scroll and to tell from code.
+- A thin line with your icon and a number starts each turn, and your prompts are
+  in a tinted box with a bar at its left, easy to spot when you scroll and to tell
+  from code.
 - Markdown in your prompts gets the colors it has in replies, and all you typed
   stays visible.
 - When the agent fails, as on an API error, what went wrong is in a box like that

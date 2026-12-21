@@ -387,27 +387,34 @@
                                 (overlay-start box) (overlay-end box)))
                              agent-shell-studio--boxes)
                      '("First\n" "Second\nand more\n")))
-      ;; Wrapped lines have the bar too.
+      ;; Wrapped lines have the bar too, in the margin.
       (dolist (box agent-shell-studio--boxes)
         (dolist (property '(line-prefix wrap-prefix))
-          (should (equal (get-text-property 0 'face (overlay-get box property))
-                         '(:inherit agent-shell-studio-prompt-bar :height 0.4)))))
+          (let ((start (overlay-get box property)))
+            (should (string-search "agent-shell-studio-prompt-bar"
+                                   (format "%S" (get-text-property 1 'display start))))
+            (dotimes (index (length start))
+              (should (equal (car (get-text-property index 'display start))
+                             '(margin left-margin)))))))
       ;; Both were drawn without a box before, while being written.
       (dolist (response (agent-shell-studio--responses))
         (should (seq-some (lambda (overlay)
                             (equal-including-properties
-                             (overlay-get overlay 'display)
-                             (agent-shell-studio--box-edge)))
+                             (concat (overlay-get overlay 'before-string)
+                                     (overlay-get overlay 'display))
+                             (agent-shell-studio--prompt-edge)))
                           (overlays-in (map-elt response :start)
                                        (map-elt response :input-start)))))
       ;; One above each, and one above the prompt to type at.
-      (should (= 3 (cl-count '(space :align-to right)
-                             (overlays-in (point-min) (point-max))
-                             :test #'equal
-                             :key (lambda (overlay)
-                                    (let ((text (overlay-get overlay 'before-string)))
-                                      (and (not (string-empty-p (or text "")))
-                                           (get-text-property 0 'display text))))))))))
+      (should (= 3 (seq-count (lambda (overlay)
+                                (string-suffix-p
+                                 (agent-shell-studio--turn-line)
+                                 (or (overlay-get overlay 'before-string) "")))
+                              (seq-filter (lambda (overlay)
+                                            (string-prefix-p
+                                             "Me#" (or (overlay-get overlay 'before-string)
+                                                       "")))
+                                          (overlays-in (point-min) (point-max)))))))))
 
 (defun agent-shell-studio-test--face-of (string)
   "Return the faces drawn on the first STRING in the buffer, as a list."
@@ -442,6 +449,50 @@
       (should-not (car (funcall face-of "e*"))))
     (should-not (agent-shell-studio--markdown-faces "plain a_b_c"))
     (should-not (agent-shell-studio--markdown-faces ""))))
+
+(defun agent-shell-studio-test--turn-labels ()
+  "Return what is on the line above each prompt, after its icon."
+  (seq-keep (lambda (overlay)
+              (let ((text (or (overlay-get overlay 'before-string) "")))
+                (and (eq (overlay-get overlay 'agent-shell-chat--tag) 'me-label)
+                     (string-prefix-p "Me" text)
+                     (string-trim (substring-no-properties text 2)))))
+            (sort (overlays-in (point-min) (point-max))
+                  (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+
+(ert-deftest agent-shell-studio-numbers-prompts ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (should (equal (agent-shell-studio-test--turn-labels) '("#1" "#2")))
+      (agent-shell-studio-test--send "please wait" 'busy)
+      (agent-shell-prompt-steer "Also this")
+      (agent-shell-studio-test--wait (lambda () (eq (agent-shell-status) 'ready)))
+      (accept-process-output nil 0.2)
+      ;; A prompt added to a turn is not one of its own.
+      (should (equal (agent-shell-studio-test--turn-labels)
+                     '("#1" "#2" "added while working" "#3"))))))
+
+(ert-deftest agent-shell-studio-leaves-space-above-prompts ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (let ((labels (seq-filter (lambda (text) (string-prefix-p "Me" (or text "")))
+                                (mapcar (lambda (overlay)
+                                          (overlay-get overlay 'before-string))
+                                        (overlays-in (point-min) (point-max))))))
+        ;; The one sent, and the one to type at.
+        (should (= (length labels) 2))
+        (dolist (label labels)
+          (should (get-text-property (1- (length label)) 'line-spacing label)))))))
+
+(ert-deftest agent-shell-studio-marks-the-prompt-being-written ()
+  (let* ((indent agent-shell-chat--body-indent)
+         (idle (concat indent agent-shell-chat--prompt))
+         (busy (concat "* " agent-shell-chat--prompt)))
+    (should (equal (agent-shell-studio--live-marker idle) agent-shell-chat--prompt))
+    (should (equal (agent-shell-studio--live-marker busy) "* "))
+    (should (= (string-width agent-shell-chat--prompt)
+               (string-width (agent-shell-studio--draft-indent
+                              (agent-shell-chat--draft-indent)))))))
 
 (ert-deftest agent-shell-studio-draws-markdown-in-prompts ()
   (agent-shell-studio-test--with-mode
@@ -514,8 +565,8 @@ internet or DNS (ENOTFOUND)")
         (let ((label (overlay-get (agent-shell-studio--icon-overlay
                                    'agent (- (match-beginning 0) 60) (match-beginning 0))
                                   'before-string)))
-          (should (string-search (agent-shell-studio--box-edge t) label))
-          (should (string-suffix-p (agent-shell-studio--box-indent t) label)))
+          (should (string-search (agent-shell-studio--error-edge) label))
+          (should (string-suffix-p (agent-shell-studio--error-start) label)))
         ;; Folded, its text is on the line.
         (agent-shell-studio-toggle-all-responses)
         (should (string-search "Internal error: API"
