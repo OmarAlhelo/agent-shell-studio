@@ -25,7 +25,8 @@
 
 ;; agent-shell-studio changes how agent-shell conversations look:
 ;;
-;; - prompts are in a box, and icons beside the text replace the names
+;; - a thin line starts each turn, and prompts are in a box
+;; - icons beside the text replace the names
 ;; - tool calls and thoughts step back, so the replies stand out
 ;; - color in the activity means something: running or failed
 ;; - a one-line header with the model, mode, context used and status
@@ -132,8 +133,12 @@ its history, see `agent-shell-session-restore-verbosity'."
 
 (defface agent-shell-studio-prompt '((t :extend t))
   "The box around your prompts.
-Its background is derived from the theme: darker than the rest, or
-lighter where that is black already.")
+Its background is the theme's, with a little of the color of your icon.
+Code blocks have a neutral one, so that the two look different.")
+
+(defface agent-shell-studio-prompt-bar '((t :inherit agent-shell-studio-prompt))
+  "The bar at the left of the box around your prompts.
+Its background is the color of your icon.")
 
 (defface agent-shell-studio-arrow
   '((t :inherit agent-shell-studio-muted :family "Symbols Nerd Font Mono"
@@ -163,10 +168,11 @@ The rest is its background color.")
     (agent-shell-markdown-table-border . agent-shell-studio-faint))
   "Faces of agent-shell, with the face drawn on top of each.")
 
-(defun agent-shell-studio--blend (amount)
-  "Return the theme's text color, AMOUNT of it, over its background.
-Return nil when the colors are not known, as in some terminals."
-  (let ((fg (color-name-to-rgb (or (face-foreground 'default nil t) "")))
+(defun agent-shell-studio--blend (amount &optional face)
+  "Return the text color of FACE, AMOUNT of it, over the theme's background.
+FACE is `default' if nil.  Return nil when the colors are not known, as in
+some terminals."
+  (let ((fg (color-name-to-rgb (or (face-foreground (or face 'default) nil t) "")))
         (bg (color-name-to-rgb (or (face-background 'default nil t) ""))))
     (when (and fg bg)
       (apply #'color-rgb-to-hex
@@ -174,25 +180,15 @@ Return nil when the colors are not known, as in some terminals."
                                fg bg)
                      '(2))))))
 
-(defun agent-shell-studio--box-color ()
-  "Return a darker color than the theme's background, for prompts.
-Return a lighter one if that is too dark to tell them apart, or nil when
-the color is not known."
-  (when-let* ((bg (color-name-to-rgb (or (face-background 'default nil t) ""))))
-    (let ((light (nth 2 (apply #'color-rgb-to-hsl bg))))
-      (apply #'color-rgb-to-hex
-             (append (seq-map (cond ((> light 0.5) (lambda (c) (* c 0.92)))
-                                    ((> light 0.08) (lambda (c) (* c 0.7)))
-                                    (t (lambda (c) (+ c 0.12))))
-                              bg)
-                     '(2))))))
-
 (defun agent-shell-studio--set-faces (&rest _)
   "Derive the colors of the muted faces from the current theme.
 Faces you customized, or that the theme sets, keep their own."
-  (when-let* ((color (agent-shell-studio--box-color)))
+  (when-let* ((tint (agent-shell-studio--blend 0.14 'agent-shell-studio-user))
+              (color (agent-shell-studio--blend 1 'agent-shell-studio-user)))
     (face-spec-set 'agent-shell-studio-prompt
-                   `((t :background ,color :extend t)) 'face-defface-spec))
+                   `((t :background ,tint :extend t)) 'face-defface-spec)
+    (face-spec-set 'agent-shell-studio-prompt-bar
+                   `((t :background ,color)) 'face-defface-spec))
   (pcase-dolist (`(,face . ,amount) agent-shell-studio--blends)
     (when-let* ((color (agent-shell-studio--blend amount)))
       (face-spec-set face `((t :foreground ,color)) 'face-defface-spec))))
@@ -207,26 +203,28 @@ Faces you customized, or that the theme sets, keep their own."
                 'face face 'font-lock-face face)))
 
 (defvar agent-shell-studio--gaps nil
-  "Alist of fonts and the gap after an icon with each.")
+  "Alist of (FONT . TEXT) and the gap after TEXT with that font.")
 
-(defun agent-shell-studio--gap ()
-  "Return the space that makes an icon two columns wide, in columns.
-Icons are wider than a column, by how much depends on the font."
+(defun agent-shell-studio--gap (text)
+  "Return the space that makes TEXT two columns wide, in columns.
+TEXT is an icon or a bar, which are not exactly a column wide: by how much
+depends on the font."
   (if (not (display-graphic-p))
       1
-    (let ((font (frame-parameter nil 'font)))
-      (or (cdr (assoc font agent-shell-studio--gaps))
-          (let* ((icon (agent-shell-studio--icon "nf-cod-account" 'default))
-                 (width (/ (float (string-pixel-width icon)) (frame-char-width)))
+    (let ((key (cons (frame-parameter nil 'font) (substring-no-properties text))))
+      (or (cdr (assoc key agent-shell-studio--gaps))
+          (let* ((width (/ (float (string-pixel-width text)) (frame-char-width)))
                  (gap (max 0.2 (- 2 width))))
-            (push (cons font gap) agent-shell-studio--gaps)
+            (push (cons key gap) agent-shell-studio--gaps)
             gap)))))
 
 (defun agent-shell-studio--icon-column (name face)
   "Return the codicon NAME drawn in FACE, filling two columns.
 What follows is then in line with the text around it."
-  (concat (agent-shell-studio--icon name face)
-          (propertize " " 'display `(space :width ,(agent-shell-studio--gap)))))
+  (let ((icon (agent-shell-studio--icon name face)))
+    (concat icon
+            (propertize " " 'display
+                        `(space :width ,(agent-shell-studio--gap icon))))))
 
 ;;;; Prompts and responses
 
@@ -235,11 +233,9 @@ What follows is then in line with the text around it."
 ;; the text: `agent-shell-studio--label' draws them, and
 ;; `agent-shell-studio--rows' takes out the lines that would follow.
 
-(defconst agent-shell-studio--margin 2
-  "Width of the left margin, where the icons are.")
-
-(defconst agent-shell-studio--indent "  "
-  "Indentation of the text of prompts and responses.")
+(defconst agent-shell-studio--margin 3
+  "Width of the left margin, where the icons are.
+That is a column for the icon, and an empty one on each side.")
 
 (defvar-local agent-shell-studio--boxes nil
   "Overlays drawing the boxes around prompts.")
@@ -268,12 +264,16 @@ The icon of a folded response is followed by a line about it."
              (fold (and start (eq role 'agent) (agent-shell-studio--fold-of start)))
              ;; The name is still there for what reads or copies it.
              (text (propertize (map-elt label :text)
-                               'display `((margin left-margin) ,(funcall button icon))
-                               'agent-shell-studio-role (if start role 'live))))
+                               'display `((margin left-margin)
+                                          ,(funcall button (concat " " icon)))
+                               'agent-shell-studio-role
+                               (cond ((not start) 'live)
+                                     ((map-elt label :steered) 'steered)
+                                     (t role)))))
         (concat text
                 (when (map-elt label :steered)
-                  (concat (propertize (concat agent-shell-studio--indent
-                                              "added while working")
+                  (concat (agent-shell-studio--prompt-indent)
+                          (propertize "added while working"
                                       'face '(agent-shell-studio-muted
                                               agent-shell-studio-prompt))
                           (propertize " " 'face 'agent-shell-studio-prompt
@@ -282,10 +282,32 @@ The icon of a folded response is followed by a line about it."
                 (when fold
                   (funcall button (overlay-get fold 'agent-shell-studio-line))))))))
 
+(defun agent-shell-studio--turn-line ()
+  "Return the line between two turns."
+  (concat (propertize " " 'display '(space :align-to right)
+                      'face '(:inherit agent-shell-studio-faint :strike-through t))
+          "\n"))
+
+(defun agent-shell-studio--bar ()
+  "Return a piece of the bar at the left of a prompt.
+It is a space in a small font, which makes it narrow; its background still
+fills the height of the line."
+  (propertize " " 'face '(:inherit agent-shell-studio-prompt-bar :height 0.4)))
+
+(defun agent-shell-studio--prompt-indent ()
+  "Return the bar, and the space between it and the text of a prompt."
+  (let ((bar (agent-shell-studio--bar)))
+    (concat bar
+            ;; Not `:align-to', which does nothing on wrapped lines.
+            (propertize " " 'face 'agent-shell-studio-prompt
+                        'display `(space :width ,(agent-shell-studio--gap bar))))))
+
 (defun agent-shell-studio--box-edge ()
   "Return a thin line in the color of the box around a prompt."
-  (propertize "\n" 'face '(:inherit agent-shell-studio-prompt :height 0.4)
-              'agent-shell-studio-edge t))
+  ;; The bar also makes it differ from the blank line above the prompt being
+  ;; written: chat mode only draws a line again when its text changes.
+  (concat (agent-shell-studio--bar)
+          (propertize "\n" 'face '(:inherit agent-shell-studio-prompt :height 0.4))))
 
 (defun agent-shell-studio--rows (split text)
   "Return the rows that draw TEXT, a label with blank lines around it.
@@ -295,17 +317,45 @@ label of this package is put on its line, instead of below it."
                                       'agent-shell-studio-role nil text)))
     (if (not start)
         (funcall split text)
-      (let ((user (eq (get-text-property start 'agent-shell-studio-role text) 'user))
-            (label (string-remove-suffix "\n\n" (substring text start))))
+      (let* ((role (get-text-property start 'agent-shell-studio-role text))
+             (user (memq role '(user steered)))
+             (label (string-remove-suffix "\n\n" (substring text start))))
         (append (funcall split (substring text 0 start))
+                ;; A prompt added to a running turn does not start another one.
+                (when (memq role '(user live))
+                  (list (agent-shell-studio--turn-line)))
                 ;; Not for the prompt being written, which has no box.
                 (when user
                   (list (agent-shell-studio--box-edge)))
                 (funcall split
                          (if user
-                             (concat label (propertize agent-shell-studio--indent
-                                                       'face 'agent-shell-studio-prompt))
+                             (concat label (agent-shell-studio--prompt-indent))
                            label)))))))
+
+(defun agent-shell-studio--whole-label (args)
+  "Put the text on the line of a response's label that is drawn whole.
+ARGS are those of `agent-shell-chat--ensure-overlay', which this is
+`:filter-args' advice of.  With too few characters to cover for a row each,
+as after a prompt added while the agent works or in a restored session,
+chat mode does not use `agent-shell-chat--label-rows'."
+  (let* ((props (plist-get args :props))
+         (text (map-elt props 'before-string)))
+    (if (not (and (eq (plist-get args :tag) 'agent)
+                  text
+                  (string-suffix-p "\n\n" text)
+                  (text-property-any 0 (length text)
+                                     'agent-shell-studio-role 'agent text)))
+        args
+      (let ((label (string-remove-suffix "\n\n" text))
+            (indent (get-text-property (plist-get args :end) 'line-prefix)))
+        (plist-put (copy-sequence args) :props
+                   (cons (cons 'before-string
+                               ;; The line of a folded response is complete.
+                               (if (and (stringp indent)
+                                        (not (string-suffix-p "\n" label)))
+                                   (concat label indent)
+                                 label))
+                         (map-delete (copy-alist props) 'before-string)))))))
 
 (defun agent-shell-studio--draw-boxes ()
   "Draw a box around each prompt that was sent."
@@ -324,8 +374,7 @@ label of this package is put on its line, instead of below it."
                     (skip-chars-forward " \t")
                     (if (eq (char-after) ?\n) (1+ (point)) (point))))
              (box (or (pop old) (make-overlay start end nil t)))
-             (indent (propertize agent-shell-studio--indent
-                                 'face 'agent-shell-studio-prompt)))
+             (indent (agent-shell-studio--prompt-indent)))
         (move-overlay box start end)
         (pcase-dolist (`(,property . ,value)
                        `((face . agent-shell-studio-prompt)
@@ -554,9 +603,10 @@ the :end of the response, and whether it is :foldable."
                               (and (= (overlay-start overlay) end)
                                    (eq (overlay-get overlay 'agent-shell-chat--tag)
                                        'me-label)
-                                   (equal-including-properties
-                                    (overlay-get overlay 'display)
-                                    (agent-shell-studio--box-edge))))
+                                   (not (equal (concat
+                                                (overlay-get overlay 'before-string)
+                                                (overlay-get overlay 'display))
+                                               "\n"))))
                             (overlays-in end (1+ end)))
                   (1- end)
                 end)))))))
@@ -965,9 +1015,9 @@ What does not fit is left out, the least important first."
 ;; `agent-shell--state' (for the usage),
 ;; `agent-shell--update-header-and-mode-line' (to redraw the header) and, for
 ;; prompts and responses, `agent-shell-chat--relabel',
-;; `agent-shell-chat--label-rows', the overlays they make, and the properties
-;; `agent-shell-ui-state', `agent-shell-steer-prefix' and
-;; `shell-maker--marker'.
+;; `agent-shell-chat--label-rows', `agent-shell-chat--ensure-overlay', the
+;; overlays they make, and the properties `agent-shell-ui-state',
+;; `agent-shell-steer-prefix' and `shell-maker--marker'.
 ;; Everything else uses documented functions, options and faces.
 
 (defconst agent-shell-studio--header-function
@@ -1054,6 +1104,8 @@ What does not fit is left out, the least important first."
               :around #'agent-shell-studio--render-header)
   (advice-add 'agent-shell-chat--label-rows
               :around #'agent-shell-studio--rows)
+  (advice-add 'agent-shell-chat--ensure-overlay
+              :filter-args #'agent-shell-studio--whole-label)
   (advice-add 'agent-shell-chat--relabel :after #'agent-shell-studio--draw)
   (add-hook 'agent-shell-markdown-render-functions
             #'agent-shell-studio--add-languages)
@@ -1071,6 +1123,7 @@ What does not fit is left out, the least important first."
   (advice-remove agent-shell-studio--header-function
                  #'agent-shell-studio--render-header)
   (advice-remove 'agent-shell-chat--label-rows #'agent-shell-studio--rows)
+  (advice-remove 'agent-shell-chat--ensure-overlay #'agent-shell-studio--whole-label)
   (advice-remove 'agent-shell-chat--relabel #'agent-shell-studio--draw)
   (remove-hook 'agent-shell-markdown-render-functions
                #'agent-shell-studio--add-languages)

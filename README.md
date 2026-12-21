@@ -5,7 +5,8 @@ conversations in Emacs.
 
 ![A conversation with agent-shell-studio and the catppuccin theme](images/screenshot.png)
 
-- Your prompts are in a darker box, easy to spot when you scroll.
+- A thin line starts each turn, and your prompts are in a tinted box with a bar at
+  its left, easy to spot when you scroll and to tell from code.
 - Icons beside the text say who is talking, instead of names above it.
 - Tool calls, thoughts and plans step back, so the replies stand out.
 - Color in the activity means something: running or failed.
@@ -78,7 +79,7 @@ center text, may move them.
 
 Set them before turning the mode on, or turn it off and on again. The faces are
 in `M-x customize-group RET agent-shell-studio`; `agent-shell-studio-prompt` is the
-box around prompts.
+box around prompts, and `agent-shell-studio-prompt-bar` its bar.
 
 While the mode is on, it sets `agent-shell-chat-label-function`,
 `agent-shell-status-kind-label-function` and `agent-shell-header-style`.

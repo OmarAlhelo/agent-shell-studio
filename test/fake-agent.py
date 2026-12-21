@@ -115,7 +115,8 @@ def main():
         elif method == "_session/steering":
             send(id=id, result={"outcome": "injected"})
             time.sleep(0.2)
-            tool(f"{turns}-e", "read", "Read more")
+            if "just answer" not in line:
+                tool(f"{turns}-e", "read", "Read more")
             say("Done.")
             send(id=waiting, result={"stopReason": "end_turn"})
         elif method and id is not None:

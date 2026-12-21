@@ -105,7 +105,8 @@
         (let ((icon (cadr (get-text-property (string-search "Mock" names)
                                              'display names))))
           (should (equal (substring-no-properties icon)
-                         (substring-no-properties (nerd-icons-codicon "nf-cod-sparkle"))))
+                         (concat " " (substring-no-properties
+                                      (nerd-icons-codicon "nf-cod-sparkle")))))
           ;; A click in the margin is looked up in the icon.
           (should (eq (lookup-key (get-text-property 0 'keymap icon)
                                   [left-margin mouse-1])
@@ -267,6 +268,35 @@
                                 (agent-shell-studio-test--names)))
         (should (string-search "Also this" (agent-shell-studio-test--visible)))))))
 
+;; With too little hidden text to draw each row apart, chat mode draws the
+;; label of a response in one piece.
+
+(defun agent-shell-studio-test--whole-labels ()
+  "Return the labels of responses that are drawn in one piece."
+  (seq-keep (lambda (overlay)
+              (let ((text (overlay-get overlay 'before-string)))
+                (and (eq (overlay-get overlay 'agent-shell-chat--tag) 'agent)
+                     text
+                     (string-prefix-p "\n" text)
+                     (substring-no-properties text))))
+            (overlays-in (point-min) (point-max))))
+
+(ert-deftest agent-shell-studio-added-prompt-has-no-blank-lines ()
+  (agent-shell-studio-test--with-mode
+    (dolist (case '(("Also this" . "\nMock") ("just answer" . "\nMock  ")))
+      (agent-shell-studio-test--with-session "please wait" 'busy
+        (agent-shell-prompt-steer (car case))
+        (agent-shell-studio-test--wait
+         (lambda () (eq (agent-shell-status) 'ready)))
+        (accept-process-output nil 0.2)
+        (should (equal (agent-shell-studio-test--whole-labels) (list (cdr case))))
+        (agent-shell-studio-test--send "Next" 'ready)
+        (agent-shell-studio-toggle-all-responses)
+        (let ((labels (agent-shell-studio-test--whole-labels)))
+          (should (= (length labels) 1))
+          (should (string-match-p "\\`\nMock[^\n]*Done\\.[^\n]*\n\\'"
+                                  (car labels))))))))
+
 (ert-deftest agent-shell-studio-folds-restored-responses ()
   (let ((agent-shell-studio-auto-fold t)
         (agent-shell-session-restore-verbosity 'full))
@@ -284,6 +314,10 @@
               (should (equal (agent-shell-studio-test--folded) '("Old one" "Old two")))
               (should (string-match-p "The cookie is saved.*  3 tool calls, 1 failed"
                                      (agent-shell-studio-test--names)))
+              (let ((labels (agent-shell-studio-test--whole-labels)))
+                (should labels)
+                (should-not (seq-some (lambda (label) (string-suffix-p "\n\n" label))
+                                      labels)))
               (agent-shell-studio-test--send "New" 'ready)
               (should (equal (agent-shell-studio-test--folded)
                              '("Old one" "Old two" "Old three"))))
@@ -352,7 +386,28 @@
                                (buffer-substring-no-properties
                                 (overlay-start box) (overlay-end box)))
                              agent-shell-studio--boxes)
-                     '("First\n" "Second\nand more\n"))))))
+                     '("First\n" "Second\nand more\n")))
+      ;; Wrapped lines have the bar too.
+      (dolist (box agent-shell-studio--boxes)
+        (dolist (property '(line-prefix wrap-prefix))
+          (should (equal (get-text-property 0 'face (overlay-get box property))
+                         '(:inherit agent-shell-studio-prompt-bar :height 0.4)))))
+      ;; Both were drawn without a box before, while being written.
+      (dolist (response (agent-shell-studio--responses))
+        (should (seq-some (lambda (overlay)
+                            (equal-including-properties
+                             (overlay-get overlay 'display)
+                             (agent-shell-studio--box-edge)))
+                          (overlays-in (map-elt response :start)
+                                       (map-elt response :input-start)))))
+      ;; One above each, and one above the prompt to type at.
+      (should (= 3 (cl-count '(space :align-to right)
+                             (overlays-in (point-min) (point-max))
+                             :test #'equal
+                             :key (lambda (overlay)
+                                    (let ((text (overlay-get overlay 'before-string)))
+                                      (and (not (string-empty-p (or text "")))
+                                           (get-text-property 0 'display text))))))))))
 
 ;;;; Code blocks
 
