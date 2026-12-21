@@ -409,6 +409,66 @@
                                       (and (not (string-empty-p (or text "")))
                                            (get-text-property 0 'display text))))))))))
 
+(defun agent-shell-studio-test--face-of (string)
+  "Return the faces drawn on the first STRING in the buffer, as a list."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward string)
+    (ensure-list (get-char-property (match-beginning 0) 'face))))
+
+(ert-deftest agent-shell-studio-markdown-faces-cover-what-was-typed ()
+  (agent-shell-studio-test--with-mode
+    (let* ((text "## Title\n`x` **b** \\*e*\n- [x] *i*\n```python\nreturn 1\n```")
+           (faces (agent-shell-studio--markdown-faces text))
+           (face-of (lambda (string)
+                      (let ((at (string-search string text)))
+                        (ensure-list
+                         (nth 2 (seq-find (lambda (span)
+                                            (and (<= (car span) at) (< at (cadr span))))
+                                          faces)))))))
+      (pcase-dolist (`(,string . ,face)
+                     '(("##" . agent-shell-studio-muted)
+                       ("Title" . agent-shell-markdown-header-2)
+                       ("`x" . agent-shell-studio-muted)
+                       ("x`" . agent-shell-markdown-inline-code)
+                       ("**b" . agent-shell-studio-muted)
+                       ("b*" . agent-shell-markdown-bold)
+                       ("- [" . agent-shell-studio-muted)
+                       ("i*" . agent-shell-markdown-italic)
+                       ("```" . agent-shell-studio-muted)
+                       ("return" . font-lock-keyword-face)
+                       ("1\n" . agent-shell-markdown-source-block)))
+        (should (memq face (funcall face-of string))))
+      (should-not (car (funcall face-of "e*"))))
+    (should-not (agent-shell-studio--markdown-faces "plain a_b_c"))
+    (should-not (agent-shell-studio--markdown-faces ""))))
+
+(ert-deftest agent-shell-studio-draws-markdown-in-prompts ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "# Heading\nuse `code`" 'ready
+      (should (string-search "# Heading\nuse `code`" (buffer-string)))
+      (should (memq 'agent-shell-markdown-header-1
+                    (agent-shell-studio-test--face-of "Heading")))
+      (should (memq 'agent-shell-markdown-inline-code
+                    (agent-shell-studio-test--face-of "code`")))
+      (let ((drawn (lambda ()
+                     (map-elt (overlay-get (car agent-shell-studio--boxes)
+                                           'agent-shell-studio-markdown)
+                              :overlays))))
+        ;; What did not change is not drawn again.
+        (let ((before (funcall drawn)))
+          (agent-shell-studio-test--send "please wait" 'busy)
+          (agent-shell-prompt-steer "# Added `just answer`")
+          (agent-shell-studio-test--wait
+           (lambda () (eq (agent-shell-status) 'ready)))
+          (should before)
+          (should (eq before (funcall drawn))))
+        (should (memq 'agent-shell-markdown-header-1
+                      (agent-shell-studio-test--face-of "Added")))
+        (agent-shell-studio-mode -1)
+        (should-not (memq 'agent-shell-markdown-header-1
+                          (agent-shell-studio-test--face-of "Heading")))))))
+
 ;;;; Code blocks
 
 (defun agent-shell-studio-test--colored-p (markdown string)

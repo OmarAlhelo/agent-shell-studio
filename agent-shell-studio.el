@@ -26,6 +26,7 @@
 ;; agent-shell-studio changes how agent-shell conversations look:
 ;;
 ;; - a thin line starts each turn, and prompts are in a box
+;; - markdown in prompts has the faces it has in replies
 ;; - icons beside the text replace the names
 ;; - tool calls and thoughts step back, so the replies stand out
 ;; - color in the activity means something: running or failed
@@ -131,10 +132,11 @@ its history, see `agent-shell-session-restore-verbosity'."
 (defface agent-shell-studio-faint '((t :inherit shadow))
   "Lines and table borders.")
 
-(defface agent-shell-studio-prompt '((t :extend t))
+(defface agent-shell-studio-prompt '((t :weight normal :extend t))
   "The box around your prompts.
 Its background is the theme's, with a little of the color of your icon.
-Code blocks have a neutral one, so that the two look different.")
+Code blocks have a neutral one, so that the two look different.  Its
+weight is normal, for what is bold in a prompt to stand out.")
 
 (defface agent-shell-studio-prompt-bar '((t :inherit agent-shell-studio-prompt))
   "The bar at the left of the box around your prompts.
@@ -186,7 +188,8 @@ Faces you customized, or that the theme sets, keep their own."
   (when-let* ((tint (agent-shell-studio--blend 0.14 'agent-shell-studio-user))
               (color (agent-shell-studio--blend 1 'agent-shell-studio-user)))
     (face-spec-set 'agent-shell-studio-prompt
-                   `((t :background ,tint :extend t)) 'face-defface-spec)
+                   `((t :background ,tint :weight normal :extend t))
+                   'face-defface-spec)
     (face-spec-set 'agent-shell-studio-prompt-bar
                    `((t :background ,color)) 'face-defface-spec))
   (pcase-dolist (`(,face . ,amount) agent-shell-studio--blends)
@@ -357,15 +360,95 @@ chat mode does not use `agent-shell-chat--label-rows'."
                                  label))
                          (map-delete (copy-alist props) 'before-string)))))))
 
+(defun agent-shell-studio--markdown-faces (text)
+  "Return the faces for the markdown in TEXT, as a list of (START END FACE).
+The positions are those in TEXT, from 0.  They are found by letting
+agent-shell render a copy, in which each character knows its position.
+What is not there afterwards is markup."
+  (let* ((size (length text))
+         (text (substring-no-properties text))
+         (faces (make-vector size 'agent-shell-studio-muted))
+         (from 0)
+         spans)
+    (dotimes (index size)
+      (put-text-property index (1+ index) 'agent-shell-studio-index index text))
+    (with-temp-buffer
+      (insert text)
+      (let ((agent-shell-markdown-prettify-tables nil)
+            (agent-shell-markdown-render-functions
+             (list #'agent-shell-studio--add-languages)))
+        (agent-shell-markdown-replace-markup :force t :render-images nil))
+      (goto-char (point-min))
+      (while (not (eobp))
+        (when-let* ((index (get-text-property (point) 'agent-shell-studio-index))
+                    ;; What agent-shell adds around a code block has the
+                    ;; properties of the first character in it.
+                    ((eq (char-after) (aref text index))))
+          (let ((face (get-text-property (point) 'face)))
+            (aset faces index
+                  ;; This one has the background of `default', not the box's.
+                  (if (memq 'agent-shell-markdown-list-marker (ensure-list face))
+                      'agent-shell-studio-muted
+                    face))))
+        (forward-char)))
+    (while (< from size)
+      (let ((face (aref faces from))
+            (to (1+ from)))
+        (while (and (< to size) (equal face (aref faces to)))
+          (setq to (1+ to)))
+        (when face
+          (push (list from to face) spans))
+        (setq from to)))
+    (nreverse spans)))
+
+(defun agent-shell-studio--draw-markdown (box start end)
+  "Draw the markdown of the prompt in BOX, which is from START to END.
+All that was typed stays visible."
+  (let ((text (buffer-substring-no-properties start end))
+        (drawn (overlay-get box 'agent-shell-studio-markdown)))
+    ;; This is called often, and prompts rarely change once sent.
+    (unless (and drawn
+                 (eql start (marker-position (map-elt drawn :start)))
+                 (equal text (map-elt drawn :text)))
+      (agent-shell-studio--clear-markdown box)
+      (overlay-put
+       box 'agent-shell-studio-markdown
+       (list (cons :start (copy-marker start))
+             (cons :text text)
+             (cons :overlays
+                   (seq-map
+                    (pcase-lambda (`(,from ,to ,face))
+                      (let ((overlay (make-overlay (+ start from) (+ start to))))
+                        (overlay-put overlay 'face face)
+                        (overlay-put overlay 'priority 60)
+                        (overlay-put overlay 'evaporate t)
+                        overlay))
+                    (agent-shell-studio--markdown-faces text))))))))
+
+(defun agent-shell-studio--clear-markdown (box)
+  "Undo `agent-shell-studio--draw-markdown' for BOX."
+  (when-let* ((drawn (overlay-get box 'agent-shell-studio-markdown)))
+    (mapc #'delete-overlay (map-elt drawn :overlays))
+    (set-marker (map-elt drawn :start) nil)
+    (overlay-put box 'agent-shell-studio-markdown nil)))
+
+(defun agent-shell-studio--delete-boxes (boxes)
+  "Delete BOXES, and what is drawn in them."
+  (mapc #'agent-shell-studio--clear-markdown boxes)
+  (mapc #'delete-overlay boxes))
+
 (defun agent-shell-studio--draw-boxes ()
   "Draw a box around each prompt that was sent."
   (let ((old agent-shell-studio--boxes) boxes)
     (dolist (response (agent-shell-studio--responses))
       (let* ((start (map-elt response :input-start))
+             (text-start (save-excursion
+                           (goto-char start)
+                           (skip-chars-forward " \t\n")
+                           (point)))
+             (text-end (+ text-start (length (map-elt response :prompt))))
              (end (save-excursion
-                    (goto-char start)
-                    (skip-chars-forward " \t\n")
-                    (goto-char (+ (point) (length (map-elt response :prompt))))
+                    (goto-char text-end)
                     ;; In a restored session, a hidden marker comes before
                     ;; the end of the line.
                     (when (get-text-property (point) 'shell-maker--marker)
@@ -386,8 +469,14 @@ chat mode does not use `agent-shell-chat--label-rows'."
                                             (agent-shell-studio--box-edge)))))
           (unless (equal-including-properties (overlay-get box property) value)
             (overlay-put box property value)))
+        ;; Not for the hidden "[steer] " before a prompt that was added.
+        (when (get-text-property start 'agent-shell-steer-prefix)
+          (setq text-start (min text-end
+                                (next-single-property-change
+                                 start 'agent-shell-steer-prefix nil text-end))))
+        (agent-shell-studio--draw-markdown box text-start text-end)
         (push box boxes)))
-    (mapc #'delete-overlay old)
+    (agent-shell-studio--delete-boxes old)
     (setq agent-shell-studio--boxes (nreverse boxes))))
 
 (defun agent-shell-studio--draw (&optional from)
@@ -827,7 +916,7 @@ For `agent-shell-chat-mode-hook'."
     (dolist (fold agent-shell-studio--folds)
       (delete-overlay (overlay-get fold 'agent-shell-studio-head))
       (delete-overlay fold))
-    (mapc #'delete-overlay agent-shell-studio--boxes)
+    (agent-shell-studio--delete-boxes agent-shell-studio--boxes)
     (setq agent-shell-studio--folds nil
           agent-shell-studio--boxes nil)
     (agent-shell-studio--set-margin (default-value 'left-margin-width))

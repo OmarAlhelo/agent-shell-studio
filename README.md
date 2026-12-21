@@ -7,6 +7,8 @@ conversations in Emacs.
 
 - A thin line starts each turn, and your prompts are in a tinted box with a bar at
   its left, easy to spot when you scroll and to tell from code.
+- Markdown in your prompts gets the colors it has in replies, and all you typed
+  stays visible.
 - Icons beside the text say who is talking, instead of names above it.
 - Tool calls, thoughts and plans step back, so the replies stand out.
 - Color in the activity means something: running or failed.
