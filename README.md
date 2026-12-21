@@ -9,6 +9,8 @@ conversations in Emacs.
   its left, easy to spot when you scroll and to tell from code.
 - Markdown in your prompts gets the colors it has in replies, and all you typed
   stays visible.
+- When the agent fails, as on an API error, what went wrong is in a box like that
+  in the color of errors, instead of a frame of line characters.
 - Icons beside the text say who is talking, instead of names above it.
 - Tool calls, thoughts and plans step back, so the replies stand out.
 - Color in the activity means something: running or failed.
@@ -81,7 +83,8 @@ center text, may move them.
 
 Set them before turning the mode on, or turn it off and on again. The faces are
 in `M-x customize-group RET agent-shell-studio`; `agent-shell-studio-prompt` is the
-box around prompts, and `agent-shell-studio-prompt-bar` its bar.
+box around prompts, and `agent-shell-studio-prompt-bar` its bar;
+errors have `agent-shell-studio-error` and `agent-shell-studio-error-bar`.
 
 While the mode is on, it sets `agent-shell-chat-label-function`,
 `agent-shell-status-kind-label-function` and `agent-shell-header-style`.

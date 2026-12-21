@@ -3,6 +3,9 @@
 
 Used by the tests, and to look at the package without a real agent. A prompt
 with "wait" in it stops while a tool runs; one with "ask" asks for permission.
+One with "fail" ends as an API error does: it is said, and fails the turn; with
+"at once" too, that is all there is, with "quietly" it is not said, and with
+"softly" the turn does not fail.
 A prompt added to a waiting turn finishes it. A session that is loaded has three
 turns.
 """
@@ -56,6 +59,9 @@ if err := session.Save(r, w); err != nil {
 """
 
 
+API_ERROR = "API Error: Can't reach the API server \u2014 check your internet or DNS (ENOTFOUND)"
+
+
 def turn(prompt, n):
     update("agent_thought_chunk", content={"type": "text", "text": "Look at the callback first."})
     tool(f"{n}-a", "read", "Read auth/callback.go")
@@ -103,7 +109,16 @@ def main():
         elif method == "session/prompt":
             turns += 1
             prompt = " ".join(b.get("text", "") for b in message["params"]["prompt"])
-            if turn(prompt, turns):
+            if "fail" in prompt:
+                if "at once" not in prompt:
+                    tool(f"{turns}-a", "read", "Read auth/callback.go")
+                if "quietly" not in prompt:
+                    update("agent_message_chunk", content={"type": "text", "text": API_ERROR})
+                if "softly" in prompt:
+                    send(id=id, result={"stopReason": "end_turn"})
+                    continue
+                send(id=id, error={"code": -32603, "message": "Internal error: " + API_ERROR})
+            elif turn(prompt, turns):
                 send(id=id, result={"stopReason": "end_turn"})
             else:
                 waiting = id

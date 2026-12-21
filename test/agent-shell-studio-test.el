@@ -469,6 +469,67 @@
         (should-not (memq 'agent-shell-markdown-header-1
                           (agent-shell-studio-test--face-of "Heading")))))))
 
+(defun agent-shell-studio-test--shown (start end)
+  "Return the text from START to END as drawn by the boxes around errors."
+  (let ((position start) (text ""))
+    (while (< position end)
+      (let ((overlay (seq-find (lambda (overlay)
+                                 (and (memq overlay agent-shell-studio--errors)
+                                      (overlay-get overlay 'display)))
+                               (overlays-at position))))
+        (setq text (concat text
+                           (if overlay
+                               (overlay-get overlay 'display)
+                             (char-to-string (char-after position))))
+              position (if overlay (overlay-end overlay) (1+ position)))))
+    (substring-no-properties text)))
+
+(defun agent-shell-studio-test--errors ()
+  "Return the text shown in each box around an error."
+  (mapcar (lambda (box)
+            (agent-shell-studio-test--shown (overlay-start box) (overlay-end box)))
+          (sort (seq-filter (lambda (overlay)
+                              (eq (overlay-get overlay 'face) 'agent-shell-studio-error))
+                            agent-shell-studio--errors)
+                (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+
+(ert-deftest agent-shell-studio-draws-errors-in-a-box ()
+  (agent-shell-studio-test--with-mode
+    (agent-shell-studio-test--with-session "First" 'ready
+      (should-not agent-shell-studio--errors)
+      (let ((text "API Error: Can't reach the API server \u2014 check your \
+internet or DNS (ENOTFOUND)")
+            (code (if (display-graphic-p) "\nError -32603   Details "
+                    "\nError -32603  [ Details ]")))
+        (dolist (prompt '("fail" "fail at once" "fail quietly" "fail softly"))
+          (agent-shell-studio-test--send prompt 'ready))
+        ;; Said twice, it is shown once.
+        (should (equal (agent-shell-studio-test--errors)
+                       (list (concat text code) (concat text code)
+                             (concat "Internal error: " text code) text)))
+        ;; Beside an icon, the bar and the edge above are drawn with it.
+        (goto-char (point-min))
+        (search-forward "fail at once")
+        (search-forward "API Error")
+        (let ((label (overlay-get (agent-shell-studio--icon-overlay
+                                   'agent (- (match-beginning 0) 60) (match-beginning 0))
+                                  'before-string)))
+          (should (string-search (agent-shell-studio--box-edge t) label))
+          (should (string-suffix-p (agent-shell-studio--box-indent t) label)))
+        ;; Folded, its text is on the line.
+        (agent-shell-studio-toggle-all-responses)
+        (should (string-search "Internal error: API"
+                               (agent-shell-studio-test--names))))
+      (agent-shell-studio-mode -1)
+      (should-not agent-shell-studio--errors)
+      (should (string-search "╭─" (buffer-string))))))
+
+(ert-deftest agent-shell-studio-mentions-of-errors-are-not-errors ()
+  (with-temp-buffer
+    (insert "It prints API Error: 500.\n\nAPI Error: 500\n\nI fixed that.")
+    (should-not (agent-shell-studio--error-in
+                 (list "1-agent_message_chunk" (point-min) (point-max))))))
+
 ;;;; Code blocks
 
 (defun agent-shell-studio-test--colored-p (markdown string)
